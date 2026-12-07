@@ -14,7 +14,7 @@ StateTree use.
 
 | | |
 | --- | --- |
-| Engine | Built and tested against Unreal Engine 5.8 |
+| Engine | Built and tested against Unreal Engine 5.8 / 5.9 |
 | Plugin dependencies | Niagara, DataValidation |
 | Module dependencies | Core, CoreUObject, Engine, Niagara |
 | Project | Must compile C++: the plugin ships as source, with no prebuilt binaries |
