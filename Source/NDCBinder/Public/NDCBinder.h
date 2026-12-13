@@ -49,7 +49,9 @@ struct FNiagaraTypeDefinition;
 //~    offer a native one instead finds no function and quietly offers nothing. Every engine use of
 //~    HasNativeMake names a real function; naming nothing is this plugin's own use of the same gate,
 //~    which is why it is spelled out here. UHT does check the value is a well-formed long path name
-//~    — existence it does not check — so the sentinel has to look like one.
+//~    — existence it does not check — so the sentinel has to look like one. ScriptDefaultMake and
+//~    ScriptDefaultBreak tell PythonScriptPlugin to use its default struct construction/access instead
+//~    of resolving those sentinel paths and logging LogPython errors after PostEngineInit.
 //~
 //~ All of this gates editor menus, not the runtime: a node someone already placed keeps compiling.
 //~ NDCBinder.Editor.GraphSurface pins all three cases so they stay this way.
@@ -713,7 +715,7 @@ private:
  * event data field or bound function. Rows added for variables that no longer exist are kept (never
  * destructive) and skipped at write time.
  */
-USTRUCT(BlueprintType, meta = (DisableSplitPin,
+USTRUCT(BlueprintType, meta = (DisableSplitPin, ScriptDefaultMake, ScriptDefaultBreak,
 	HasNativeMake = "/Script/NDCBinder.NDCBinderLibrary.NoMakeNode",
 	HasNativeBreak = "/Script/NDCBinder.NDCBinderLibrary.NoBreakNode"))
 struct NDCBINDER_API FNDCBinder

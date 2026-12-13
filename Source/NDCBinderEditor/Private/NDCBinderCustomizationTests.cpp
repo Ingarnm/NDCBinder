@@ -363,6 +363,11 @@ bool FNDCBinderGraphSurfaceTest::RunTest(const FString& Parameters)
 			FindObject<UFunction>(nullptr, *Named, EFindObjectFlags::ExactClass));
 	}
 
+	TestTrue(TEXT("the writer suppresses PythonScriptPlugin make lookup via ScriptDefaultMake"),
+		Writer->HasMetaData(TEXT("ScriptDefaultMake")));
+	TestTrue(TEXT("the writer suppresses PythonScriptPlugin break lookup via ScriptDefaultBreak"),
+		Writer->HasMetaData(TEXT("ScriptDefaultBreak")));
+
 	// The rows: internal, and not offered anywhere a user picks a type.
 	for (const UScriptStruct* const Row : { FNDCVariableBinding::StaticStruct(), FNDCContextBinding::StaticStruct() })
 	{
