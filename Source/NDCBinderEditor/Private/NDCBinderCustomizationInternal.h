@@ -18,6 +18,8 @@
 #include "EdGraph/EdGraphPin.h"
 #include "NDCBinder.h"
 
+class IPropertyHandle;
+class FResetToDefaultOverride;
 class FMenuBuilder;
 class UBlueprint;
 class UEdGraph;
@@ -55,8 +57,46 @@ namespace NDCBinderCustomizationPrivate
 		const TFunction<bool(const FNDCBinder&, const FProperty*)>& AcceptsField,
 		const TFunction<void(FBoundTo)>& OnPick);
 
-	/** True when the settings say this panel draws no row for this field of this context type. */
-	bool IsHiddenContextField(const UScriptStruct* ContextType, const FProperty& Field);
+	enum class EContextMode : uint8 { Hidden, Native, Boolean, Binding };
+
+	struct FContextRow
+	{
+		FProperty* Field;
+		EContextMode Mode = EContextMode::Hidden;
+		FName Checkbox = NAME_None;
+	};
+
+	TArray<FContextRow> DescribeContextRows(const UScriptStruct* Type, const TArray<FNDCContextBinding>& Bindings);
+	void SetContextSource(TSharedRef<IPropertyHandle> Rows, FName Name, TOptional<FNDCContextBinding> Source);
+
+	/** Resolve the parent binder of each selected object through the property path of its rows. */
+	struct FBindingDefaults
+	{
+		explicit FBindingDefaults(TSharedRef<IPropertyHandle> InRows);
+		const FNDCBinder* Parent(int32 Index) const;
+		bool CanEdit() const;
+
+		TSharedRef<IPropertyHandle> Rows;
+
+	private:
+		TSharedPtr<IPropertyHandle> Writer;
+		TArray<TWeakObjectPtr<UObject>, TInlineAllocator<1>> Archetypes;
+	};
+
+	struct FContextDefaults : FBindingDefaults
+	{
+		FContextDefaults(TSharedRef<IPropertyHandle> InRows, const UScriptStruct* Type);
+		const uint8* Value(int32 Index) const;
+		TOptional<bool> NativeBool(FName Name) const;
+		void SetBool(FName Name, bool bValue) const;
+
+		FInstancedStruct Native;
+	};
+
+	FResetToDefaultOverride MakePayloadRowReset(TSharedRef<const FBindingDefaults> Defaults, FNDCVariableTarget Target);
+	FResetToDefaultOverride MakeContextRowReset(TSharedRef<const FContextDefaults> Defaults, FName Name,
+		TSharedPtr<IPropertyHandle> Context = nullptr, FName Checkbox = NAME_None);
+	ECheckBoxState ReadContextBool(TSharedRef<IPropertyHandle> Rows, FName Name, bool bDefault);
 
 	/**
 	 * The whole of what pasting into a payload row does, short of writing it: read the clipboard,

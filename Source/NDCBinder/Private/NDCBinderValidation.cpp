@@ -34,7 +34,7 @@
 
 #define LOCTEXT_NAMESPACE "NDCBinderValidation"
 
-namespace NDCBinderValidationPrivate
+namespace NDCBinderDiagnostics
 {
 	/**
 	 * The classes a context field will take, as a list to put in a message. Empty when it takes any.
@@ -113,7 +113,7 @@ namespace NDCBinderValidationPrivate
 	 * less can go wrong than with a function — there is no class, no signature and no call — so there
 	 * are only two answers: the field is gone, or its type no longer fits.
 	 */
-	static FText DescribeEventDataProblem(const FNDCBinder& Writer, FName FieldName, TFunctionRef<bool(const FProperty*)> Accepts, const FProperty* ContextField = nullptr)
+	FText DescribeEventDataProblem(const FNDCBinder& Writer, FName FieldName, TFunctionRef<bool(const FProperty*)> Accepts, const FProperty* ContextField)
 	{
 		const FProperty* Field = Writer.FindEventDataField(FieldName);
 		if (!Field)
@@ -139,7 +139,7 @@ namespace NDCBinderValidationPrivate
 	}
 
 	/** What a bound name is worth on this class right now, as a sentence, or empty when it is fine. */
-	static FText DescribeProblem(const FNDCBinder& Writer, const UClass* OwnerClass, FName FunctionName, TFunctionRef<bool(const UFunction*)> Accepts, const FProperty* ContextField = nullptr)
+	FText DescribeProblem(const FNDCBinder& Writer, const UClass* OwnerClass, FName FunctionName, TFunctionRef<bool(const UFunction*)> Accepts, const FProperty* ContextField)
 	{
 		const UFunction* Func = OwnerClass->FindFunctionByName(FunctionName);
 		if (!Func)
@@ -187,9 +187,29 @@ namespace NDCBinderValidationPrivate
 	}
 }
 
+FText FNDCVariableTarget::DescribeConflict(const UNiagaraDataChannel* Channel, const FNDCVariableBinding& Row)
+{
+	FNDCVariableTarget Target;
+	if (!Channel || Find(Channel, Row, Target))
+	{
+		return FText::GetEmpty();
+	}
+	if (Target.Name.IsNone())
+	{
+		return LOCTEXT("VariableGone", "the channel no longer contains this variable");
+	}
+	auto Describe = [](ENDCVariableType Kind, const UEnum* Definition)
+	{
+		return FText::FromString(Definition ? Definition->GetPathName()
+			: StaticEnum<ENDCVariableType>()->GetNameStringByValue(static_cast<int64>(Kind)));
+	};
+	return FText::Format(LOCTEXT("ChannelTypeChanged", "the stored type is {0} but the channel expects {1}"),
+		Describe(Row.Type, Row.EnumDef), Describe(Target.Type, Target.Enum));
+}
+
 EDataValidationResult FNDCBinder::ValidateBindings(const UClass* OwnerClass, const FString& WriterName, FDataValidationContext& Context) const
 {
-	using namespace NDCBinderValidationPrivate;
+	using namespace NDCBinderDiagnostics;
 
 	// Bound names are resolved against this class, so without one there is nothing to judge a row by
 	// — not "everything is fine", which is why this is NotValidated rather than Valid.
@@ -253,15 +273,31 @@ EDataValidationResult FNDCBinder::ValidateBindings(const UClass* OwnerClass, con
 
 	if (ContextType)
 	{
+		TSet<FName> Seen;
 		for (const FNDCContextBinding& Binding : ContextBindings)
 		{
 			const FText What = FText::Format(
 				LOCTEXT("ContextFieldWhatFmt", "access context field '{0}'"), FText::FromName(Binding.FieldName));
 
 			const FProperty* Field = ContextType->FindPropertyByName(Binding.FieldName);
-			if (!Field)
+			bool bDuplicate = false;
+			Seen.Add(Binding.FieldName, &bDuplicate);
+			if (bDuplicate)
+			{
+				Error(What, LOCTEXT("ContextDuplicate", "the input has more than one source"), KeepsDefault);
+				continue;
+			}
+			if (!Field || !Field->HasMetaData(TEXT("NDCAccessContextInput")))
 			{
 				Error(What, LOCTEXT("ContextFieldGone", "this channel's access context has no such field"), KeepsDefault);
+				continue;
+			}
+			if (Binding.Source == ENDCValueSource::Constant)
+			{
+				if (!Field->IsA<FBoolProperty>() || !Field->HasAnyPropertyFlags(CPF_Transient))
+				{
+					Error(What, LOCTEXT("ContextBadConstant", "a context constant requires a transient boolean input"), KeepsDefault);
+				}
 				continue;
 			}
 			if (Binding.Source == ENDCValueSource::EventData)
@@ -297,36 +333,16 @@ EDataValidationResult FNDCBinder::ValidateBindings(const UClass* OwnerClass, con
 		}
 	}
 
-	// Gathered once for the loop, and empty when there is no channel — which IsBindingStale reads as
-	// "nothing to judge against", and is already its own warning above.
-	const TSet<FName> ChannelVariableNames = GetChannelVariableNames();
-
+	const UNiagaraDataChannel* Channel = GetChannel();
 	for (const FNDCVariableBinding& Binding : Bindings)
 	{
 		const FText What = FText::Format(LOCTEXT("BindingWhatFmt", "binding '{0}'"), FText::FromName(Binding.VarName));
-
-		// An AUTHORED row the channel has no variable for is drift, not an unfinished asset: it cannot
-		// be made to work by picking something, at write time it silently does nothing, and what it
-		// holds — a getter written for that variable, a value typed into it — is someone's work. So it
-		// fails the compile, and the panel gives it a button that deletes it.
-		//
-		// Kept rather than deleted, and the error is what makes that safe: putting the variable back
-		// revives the row with everything authored on it, and until then nothing ships holding a row
-		// that writes nowhere.
-		//
-		// A row holding NOTHING is passed over in silence — not even the unfinished-row warning below,
-		// which would be advice to finish a row that is about to be deleted. It does not survive the
-		// next sync either; see BuildSyncedBindings for why the two halves have to agree. Reporting it
-		// would mean that removing one variable fails the compile of every asset on the channel,
-		// nearly all of which never said anything about it. That error names a row its author never
-		// wrote and cannot be expected to care about, and there is no state behind it to lose.
-		if (FNDCBinder::IsBindingStale(Binding, ChannelVariableNames))
+		const FText Conflict = FNDCVariableTarget::DescribeConflict(Channel, Binding);
+		if (!Conflict.IsEmpty())
 		{
 			if (Binding.HasAuthoredContent())
 			{
-				Error(What, LOCTEXT("VariableGone",
-					"this channel has no variable of that name — the row was authored against a different channel, or the variable has been removed"),
-					SkipsValue);
+				Error(What, Conflict, SkipsValue);
 			}
 			continue;
 		}

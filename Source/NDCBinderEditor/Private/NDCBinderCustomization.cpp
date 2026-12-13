@@ -3,7 +3,6 @@
 #include "NDCBinderCustomization.h"
 #include "NDCBinderCustomizationInternal.h"
 
-#include "NDCBinderEditorSettings.h"
 #include "NiagaraDataChannel_GameplayBurst.h"
 
 #include "DetailLayoutBuilder.h"
@@ -32,9 +31,9 @@
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "Kismet2/KismetEditorUtilities.h"
 #include "ScopedTransaction.h"
+#include "SResetToDefaultPropertyEditor.h"
 #include "SourceCodeNavigation.h"
 #include "Subsystems/AssetEditorSubsystem.h"
-#include "SResetToDefaultPropertyEditor.h"
 #include "Styling/AppStyle.h"
 #include "Styling/StyleColors.h"
 #include "Widgets/Images/SImage.h"
@@ -74,13 +73,35 @@ namespace NDCBinderCustomizationPrivate
 	 * tell, from the panel alone, which of them would stop a build.
 	 */
 
-	/** Raw read of the writer being edited (the first instance — the bind menu only needs its EventDataType). */
+	/** A read-only comparison across the entire selection. */
+	static bool SelectionNeedsSync(const TSharedRef<IPropertyHandle>& StructPropertyHandle)
+	{
+		bool bNeedsSync = false;
+		StructPropertyHandle->EnumerateConstRawData([&](const void* Data, int32, int32)
+		{
+			const auto* Writer = static_cast<const FNDCBinder*>(Data);
+			bNeedsSync |= Writer && Writer->NeedsBindingSync();
+			return !bNeedsSync;
+		});
+		return bNeedsSync;
+	}
+
 	static const FNDCBinder* GetWriterData(const TSharedRef<IPropertyHandle>& StructHandle)
 	{
-		void* RawData = nullptr;
-		return StructHandle->GetValueData(RawData) == FPropertyAccess::Success
-			? static_cast<const FNDCBinder*>(RawData)
-			: nullptr;
+		const FNDCBinder* First = nullptr;
+		StructHandle->EnumerateConstRawData([&](const void* Raw, int32, int32)
+		{
+			const auto* Current = static_cast<const FNDCBinder*>(Raw);
+			if (!Current || (First && (First->GetChannel() != Current->GetChannel()
+				|| First->GetEventDataType() != Current->GetEventDataType())))
+			{
+				First = nullptr;
+				return false;
+			}
+			First = First ? First : Current;
+			return true;
+		});
+		return First;
 	}
 
 	/**
@@ -335,27 +356,7 @@ namespace NDCBinderCustomizationPrivate
 		return PinType;
 	}
 
-	/**
-	 * The event data parameter of a generated getter: a CONST REFERENCE, never a bare struct pin.
-	 *
-	 * This is a performance decision made where it is invisible, so it is written down here rather
-	 * than left to the two flags. A Blueprint parameter is passed by value unless its pin says
-	 * otherwise (KismetCompiler only adds the reference flags for arrays and for pins marked
-	 * bIsReference), and a by-value event data struct is DEEP COPIED into the parameter block on every
-	 * single call — for FGameplayCueParameters that is two tag containers and a shared pointer, per
-	 * bound row, per write. With both flags the compiler emits `const FEventData&`
-	 * (CPF_ReferenceParm | CPF_OutParm | CPF_ConstParm), which FNDCBinder's call path aliases
-	 * instead of copying.
-	 *
-	 * Both flags or neither. bIsReference alone is a mutable reference, which
-	 * FNDCBinder::GetBoundFunctionEventDataStruct refuses outright — the generated function
-	 * would not be bindable at all. That is also why the panel cannot leave this to the author: the
-	 * Blueprint UI offers a "Pass-by-Reference" checkbox and no way to say const, so the only shape
-	 * the write path wants is the one shape a designer cannot author.
-	 *
-	 * NDCBinder.Editor.GeneratedBindingSignature compiles a function from this and asserts the
-	 * parameter comes out ByConstReference.
-	 */
+	// Both flags are required. A reference pin without const would promise write-back.
 	FEdGraphPinType MakeEventDataPinType(UScriptStruct* EventDataType)
 	{
 		FEdGraphPinType PinType;
@@ -473,30 +474,6 @@ namespace NDCBinderCustomizationPrivate
 		}
 	}
 
-	/**
-	 * Whether this panel is editing something that HAS a default to revert to, and can be asked about
-	 * it safely. Both halves of that are the same question, and the answer is: is there an object.
-	 *
-	 * A Blueprint VARIABLE's Default Value panel edits a FStructOnScope. There is no archetype behind
-	 * it, so no row has anything to revert TO — its default is a freshly constructed binder with no
-	 * rows, which every row differs from, so an arrow there offers to blank rather than revert.
-	 *
-	 * And asking is not merely pointless there, it is fatal: DiffersFromDefault on a handle that leads
-	 * into the access context's FInstancedStruct resolves the same path inside a default-constructed
-	 * outer, where that struct holds nothing — and SResetToDefaultPropertyEditor asks at CONSTRUCTION,
-	 * while the layout around it is still being built. Assigning a channel to a Blueprint variable
-	 * crashed the editor on that read, in FPropertyNode's structure branch.
-	 *
-	 * So the arrows exist where an archetype does, which is every panel that edits an object: a class
-	 * defaults panel, a component template, an actor in a level.
-	 */
-	static bool HasDefaultsToRevertTo(const TSharedRef<IPropertyHandle>& StructHandle)
-	{
-		TArray<UObject*> OuterObjects;
-		StructHandle->GetOuterObjects(OuterObjects);
-		return OuterObjects.Num() > 0;
-	}
-
 	/** Raw read of the binding on the first edited instance (rows mirror the channel, so instances agree). */
 	static const FNDCVariableBinding* GetBindingData(const TSharedRef<IPropertyHandle>& BindingHandle)
 	{
@@ -505,78 +482,6 @@ namespace NDCBinderCustomizationPrivate
 			? static_cast<const FNDCVariableBinding*>(RawData)
 			: nullptr;
 	}
-
-	/**
-	 * True when this row is one of the stale rows the panel draws and the compiler fails the asset for.
-	 *
-	 * Both halves are the validator's own, asked through the same two functions rather than restated
-	 * here: a stale row holding nothing does not survive the sync above, so marking one would be
-	 * promising a compile error that never comes. What this marks is exactly what ValidateBindings
-	 * reports.
-	 */
-	static bool IsStaleAndDrawn(const FNDCVariableBinding& Row, const TSet<FName>& ChannelVarNames)
-	{
-		return FNDCBinder::IsBindingStale(Row, ChannelVarNames) && Row.HasAuthoredContent();
-	}
-
-	/**
-	 * Gives a payload row the revert arrow it has a column for and nothing to put in it.
-	 *
-	 * A widget row gets no arrow: reset-to-default belongs to property rows, and this panel draws one
-	 * row per channel variable by hand. Without this the only arrow is on the Bindings array as a
-	 * whole, so a child Blueprint that changed ONE row can revert all of them or none.
-	 *
-	 * The engine's widget rather than a button of our own: it words its own tooltip and resets through
-	 * the handle, which is what keeps the transaction and the propagation down to instances.
-	 *
-	 * WHAT IT REVERTS TO is the row this asset INHERITED — the parent Blueprint's row for this
-	 * variable, with its binding, its source and its constants.
-	 *
-	 * ONLY WHERE THE NAME STILL MATCHES, and that restriction is the whole of it. Reset on a container
-	 * element lines the element up with its counterpart BY SLOT, and there is no public way to ask a
-	 * handle what the archetype holds. Rows are synced from the channel in channel order, so slot N is
-	 * normally the same variable in parent and child — normally, but not when the parent has not been
-	 * opened since the channel changed, or when either of them carries a stale row at the end. The
-	 * row's own VarName answers it: if that does not differ from its default, the counterpart at this
-	 * slot is the same variable and the reset is the one the author expects.
-	 *
-	 * KNOWN GAP, deliberately left here rather than papered over: on a Blueprint VARIABLE's Default
-	 * Value panel this offers an arrow on rows nobody has edited. That panel edits a FStructOnScope
-	 * and has no archetype at all, so its default is a freshly constructed FNDCBinder with no rows and
-	 * every row differs from it; the VarName check does not catch it because the engine's "this
-	 * element is not in the default" test lives on the element's own node and never reaches a child of
-	 * it. An attempt to answer this by reading the archetype directly was worse on both counts — it
-	 * left the context rows as they were and made the payload rows wrong — so this stands as it is.
-	 */
-	static void BindRowResetToDefault(FDetailWidgetRow& Row, const TSharedRef<IPropertyHandle>& StructHandle, const TSharedRef<IPropertyHandle>& BindingHandle)
-	{
-		if (!HasDefaultsToRevertTo(StructHandle))
-		{
-			return;
-		}
-
-		TSharedPtr<IPropertyHandle> VarNameHandle = BindingHandle->GetChildHandle(GET_MEMBER_NAME_CHECKED(FNDCVariableBinding, VarName));
-
-		const FResetToDefaultOverride OnlyWhenTheNameMatches = FResetToDefaultOverride::Create(
-			FIsResetToDefaultVisible::CreateLambda([VarNameHandle](TSharedPtr<IPropertyHandle> Handle)
-			{
-				return Handle.IsValid() && Handle->DiffersFromDefault()
-					&& VarNameHandle.IsValid() && !VarNameHandle->DiffersFromDefault();
-			}),
-			FResetToDefaultHandler::CreateLambda([](TSharedPtr<IPropertyHandle> Handle)
-			{
-				if (Handle.IsValid())
-				{
-					Handle->ResetToDefault();
-				}
-			}));
-
-		Row.ResetToDefaultContent()
-		[
-			SNew(SResetToDefaultPropertyEditor, BindingHandle).CustomResetToDefault(OnlyWhenTheNameMatches)
-		];
-	}
-
 
 	/**
 	 * Gives a payload row the Copy and Paste its context menu offers but cannot perform.
@@ -996,6 +901,7 @@ namespace NDCBinderCustomizationPrivate
 
 	static void WriteBoundTo(const TSharedRef<IPropertyHandle>& SourceHandle, const TSharedRef<IPropertyHandle>& FunctionHandle, const TSharedRef<IPropertyHandle>& FieldHandle, FBoundTo Bound)
 	{
+		const FScopedTransaction Transaction(LOCTEXT("ChangeNDCSource", "Change NDC payload source"));
 		if (Bound.Source == ENDCValueSource::Function)
 		{
 			FunctionHandle->SetValueFromFormattedString(*Bound.Name.ToString());
@@ -1400,109 +1306,35 @@ namespace NDCBinderCustomizationPrivate
 		return MenuBuilder.MakeWidget();
 	}
 
-	/** Why a stored binding is not usable, which decides where the problem is worth showing. */
-	enum class EBindingProblem : uint8
+	static FText DiagnoseBinding(TSharedRef<IPropertyHandle> Handle, FBoundTo Bound,
+		const TFunction<bool(const FNDCBinder&, const UFunction*)>& Accepts,
+		const TFunction<bool(const FNDCBinder&, const FProperty*)>& AcceptsField, const FProperty* ContextField)
 	{
-		/** Usable, or nothing bound. */
-		None,
-		/** The function is fine; the writer's Event Data Type is what does not match it. */
-		EventDataType,
-		/** The function itself: gone, wrong return type, wrong shape. */
-		Binding,
-	};
-
-	/**
-	 * Diagnoses the name a binding currently stores. A binding survives as a bare name through
-	 * anything that changes what "accepted" means, so it keeps looking bound while the write silently
-	 * skips it — the button has to re-test rather than trust that it was valid when it was picked.
-	 *
-	 * The distinction matters for where to complain. Change Event Data Type and every row that took
-	 * the old struct goes bad at once; blaming each of them buries the one edit that caused it, so
-	 * that case is reported against Event Data Type instead and the rows stay quiet.
-	 */
-	static EBindingProblem DiagnoseBinding(const TSharedRef<IPropertyHandle>& StructHandle, FBoundTo Bound, const TFunction<bool(const FNDCBinder&, const UFunction*)>& Accepts, const TFunction<bool(const FNDCBinder&, const FProperty*)>& AcceptsField)
-	{
-		const FNDCBinder* Writer = GetWriterData(StructHandle);
-		if (!Bound.IsBound() || !Writer)
+		const FNDCBinder* Writer = GetWriterData(Handle);
+		if (!Writer || !Bound.IsBound())
 		{
-			return EBindingProblem::None;
+			return {};
 		}
-
-		// An event data field is judged against the struct alone — no class, no signature, nothing that
-		// a multi-selection could answer two ways. Either the field is still there and still fits, or it
-		// is not, and Event Data Type is what changed if so.
 		if (Bound.IsEventData())
 		{
-			const FProperty* Field = Writer->FindEventDataField(Bound.Name);
-			if (!Field)
-			{
-				return EBindingProblem::EventDataType;
-			}
-			return (AcceptsField && AcceptsField(*Writer, Field)) ? EBindingProblem::None : EBindingProblem::Binding;
+			return NDCBinderDiagnostics::DescribeEventDataProblem(*Writer, Bound.Name,
+				[&](const FProperty* Field) { return AcceptsField && AcceptsField(*Writer, Field); }, ContextField);
 		}
-
-		const FName FuncName = Bound.Name;
-
-		TArray<UObject*> OuterObjects;
-		StructHandle->GetOuterObjects(OuterObjects);
-
-		for (UObject* Obj : OuterObjects)
+		TArray<UObject*> Objects;
+		Handle->GetOuterObjects(Objects);
+		for (const UObject* Object : Objects)
 		{
-			if (!Obj)
+			if (const UClass* OwnerClass = GetLookupClass(Object))
 			{
-				continue;
-			}
-
-			const UFunction* Func = GetLookupClass(Obj)->FindFunctionByName(FuncName);
-			if (!Func)
-			{
-				return EBindingProblem::Binding;
-			}
-			if (Accepts(*Writer, Func))
-			{
-				continue;
-			}
-
-			// Would declaring the struct the function itself takes be the whole fix?
-			if (UScriptStruct* DeclaredStruct = GetDeclaredEventDataStruct(Func))
-			{
-				FNDCBinder Hypothetical = *Writer;
-				Hypothetical.SetEventDataTypeUnchecked(DeclaredStruct);
-				if (Accepts(Hypothetical, Func))
+				const FText Reason = NDCBinderDiagnostics::DescribeProblem(*Writer, OwnerClass, Bound.Name,
+					[&](const UFunction* Func) { return Accepts(*Writer, Func); }, ContextField);
+				if (!Reason.IsEmpty())
 				{
-					return EBindingProblem::EventDataType;
+					return Reason;
 				}
 			}
-			return EBindingProblem::Binding;
 		}
-		return EBindingProblem::None;
-	}
-
-	/**
-	 * Why the bound name is not usable, in one clause. The flag rules reject a function that is
-	 * otherwise shaped correctly — a replicated one, an editor-only one, one that is not const — and
-	 * "expected: (FGameplayCueParameters)" would be actively misleading for those, since the
-	 * signature is exactly right and the problem is somewhere else entirely.
-	 */
-	static FText DescribeBoundFunctionRejection(const TSharedRef<IPropertyHandle>& StructHandle, FName FuncName)
-	{
-		TArray<UObject*> OuterObjects;
-		StructHandle->GetOuterObjects(OuterObjects);
-		for (UObject* Obj : OuterObjects)
-		{
-			if (!Obj)
-			{
-				continue;
-			}
-			const UFunction* Func = GetLookupClass(Obj)->FindFunctionByName(FuncName);
-			const ENDCBindingRejection Rejection = FNDCBinder::GetBindingRejection(Func);
-			if (Rejection != ENDCBindingRejection::None)
-			{
-				return FText::FromString(FNDCBinder::DescribeRejection(Rejection));
-			}
-			break; // classes agree in multi-edit — the first object decides
-		}
-		return FText::GetEmpty();
+		return {};
 	}
 
 	/**
@@ -1700,35 +1532,6 @@ namespace NDCBinderCustomizationPrivate
 	 * icon — Unlink when unbound, Link when bound —, the bound function's return-type icon colored
 	 * by the K2 schema, and the function's name; clicking opens the function menu.
 	 */
-	/**
-	 * True when what is bound fits the field by type and is refused only by its AllowedClasses.
-	 *
-	 * Worth telling apart from a plain type mismatch: the two look identical in the panel and have
-	 * nothing in common as fixes. One is the wrong value; the other is the right kind of value from a
-	 * getter that does not promise it — SystemToSpawn takes a NiagaraSystem, and a getter declared to
-	 * return UObject may well hand one back, but the row cannot know that and will not guess.
-	 */
-	static bool IsAssignableButDisallowed(const TSharedRef<IPropertyHandle>& StructHandle, FBoundTo Bound, const FProperty* ContextField)
-	{
-		const FNDCBinder* Writer = GetWriterData(StructHandle);
-		if (!Writer || !ContextField || !Bound.IsBound())
-		{
-			return false;
-		}
-
-		const FProperty* Source = nullptr;
-		if (Bound.IsEventData())
-		{
-			Source = Writer->FindEventDataField(Bound.Name);
-		}
-		else if (const UFunction* Func = FindBoundFunction(StructHandle, Bound.Name))
-		{
-			Source = Func->GetReturnProperty();
-		}
-		return FNDCBinder::CanAssignPropertyToField(Source, ContextField)
-			&& !FNDCBinder::IsSourceAllowedByFieldClasses(Source, ContextField);
-	}
-
 	static TSharedRef<SWidget> MakeBindButton(
 		TSharedRef<IPropertyHandle> StructHandle,
 		TFunction<bool(const FNDCBinder&, const UFunction*)> Accepts,
@@ -1748,9 +1551,9 @@ namespace NDCBinderCustomizationPrivate
 		// should look like it — but they read differently in the tooltip: one is this binding's fault,
 		// the other is the writer's Event Data Type, which the banner above already names.
 		TFunction<bool()> IsBound = [GetCurrent]() { return GetCurrent().IsBound(); };
-		TFunction<EBindingProblem()> GetBindingProblem = [StructHandle, Accepts, AcceptsField, GetCurrent]()
+		TFunction<FText()> GetBindingProblem = [StructHandle, Accepts, AcceptsField, GetCurrent, ContextField]()
 		{
-			return DiagnoseBinding(StructHandle, GetCurrent(), Accepts, AcceptsField);
+			return DiagnoseBinding(StructHandle, GetCurrent(), Accepts, AcceptsField, ContextField);
 		};
 
 		return SNew(SHorizontalBox)
@@ -1766,65 +1569,20 @@ namespace NDCBinderCustomizationPrivate
 			.ButtonStyle(FAppStyle::Get(), "HoverHintOnly")
 			.HasDownArrow(false)
 			.ContentPadding(FMargin(2.f, 2.f))
-			.ToolTipText_Lambda([StructHandle, IsBound, GetBindingProblem, GetCurrent, UnboundTooltip, ContextField]()
+			.ToolTipText_Lambda([GetBindingProblem, GetCurrent, UnboundTooltip]()
 			{
 				const FBoundTo Bound = GetCurrent();
 				if (!Bound.IsBound())
 				{
 					return UnboundTooltip;
 				}
-				switch (GetBindingProblem())
+				if (const FText Problem = GetBindingProblem(); !Problem.IsEmpty())
 				{
-				case EBindingProblem::EventDataType:
-					return Bound.IsEventData()
-						? FText::Format(
-							LOCTEXT("EventDataFieldGoneTooltipFmt", "The event data struct this writer declares has no field called {0} any more, so this row is skipped at write time. Rebind it, or fix Advanced > Event Data Type."),
-							FText::FromName(Bound.Name))
-						: FText::Format(
-							LOCTEXT("EventDataTypeBoundTooltipFmt", "{0} takes a different event data struct than this writer declares, so this row is skipped at write time. The binding itself is fine — fix Advanced > Event Data Type, as the warning above this writer describes."),
-							FText::FromName(Bound.Name));
-				case EBindingProblem::Binding:
-					{
-						// Refused by the field's own AllowedClasses rather than by anything about the
-						// binding's shape. Said first, because both messages below name something that
-						// is not what went wrong — the row's type, or the writer's Event Data Type.
-						TArray<const UClass*> Allowed;
-						FNDCBinder::GetFieldAllowedClasses(ContextField, Allowed);
-						if (!Allowed.IsEmpty() && IsAssignableButDisallowed(StructHandle, Bound, ContextField))
-						{
-							TArray<FString> Names;
-							Names.Reserve(Allowed.Num());
-							for (const UClass* Class : Allowed)
-							{
-								Names.Add(Class->GetName());
-							}
-							return FText::Format(
-								LOCTEXT("DisallowedClassTooltipFmt", "{0} does not hand back one of the classes this field takes ({1}), so the row is skipped at write time. Bind it to something that returns one of those."),
-								FText::FromName(Bound.Name),
-								FText::FromString(FString::Join(Names, TEXT(" or "))));
-						}
-						if (Bound.IsEventData())
-						{
-							return FText::Format(
-								LOCTEXT("EventDataFieldTypeTooltipFmt", "{0} is not of a type this row can take, so it is skipped at write time. Rebind it to a field of the right type."),
-								FText::FromName(Bound.Name));
-						}
-						const FText Rejection = DescribeBoundFunctionRejection(StructHandle, Bound.Name);
-						return Rejection.IsEmpty()
-							? FText::Format(
-								LOCTEXT("BrokenBoundTooltipFmt", "{0} no longer matches what this writer accepts, so this row is skipped at write time. Expected: {1}. Rebind it or fix the function."),
-								FText::FromName(Bound.Name),
-								GetEventDataParamText(StructHandle))
-							: FText::Format(
-								LOCTEXT("RejectedBoundTooltipFmt", "{0} cannot be used as a binding, so this row is skipped at write time: {1}. Rebind it or fix the function."),
-								FText::FromName(Bound.Name),
-								Rejection);
-					}
-				default:
-					return Bound.IsEventData()
-						? FText::Format(LOCTEXT("BoundFieldTooltipFmt", "Reads {0} from the event data — click to rebind or clear"), FText::FromName(Bound.Name))
-						: FText::Format(LOCTEXT("BoundTooltipFmt", "Bound to {0} — click to rebind or clear"), FText::FromName(Bound.Name));
+					return FText::Format(LOCTEXT("SourceProblem", "{0}. Choose another binding or clear this source."), Problem);
 				}
+				return Bound.IsEventData()
+					? FText::Format(LOCTEXT("BoundFieldTooltipFmt", "Reads {0} from the event data — click to rebind or clear"), FText::FromName(Bound.Name))
+					: FText::Format(LOCTEXT("BoundTooltipFmt", "Bound to {0} — click to rebind or clear"), FText::FromName(Bound.Name));
 			})
 			.OnGetMenuContent_Lambda([StructHandle, Accepts, AcceptsField, IsBound, OnPick, OnClear, SuggestedName, ReturnPinType]() -> TSharedRef<SWidget>
 			{
@@ -1860,7 +1618,7 @@ namespace NDCBinderCustomizationPrivate
 					})
 					.Image_Lambda([StructHandle, GetCurrent, GetBindingProblem]() -> const FSlateBrush*
 					{
-						if (GetBindingProblem() != EBindingProblem::None)
+						if (!GetBindingProblem().IsEmpty())
 						{
 							return FAppStyle::GetBrush("Icons.Warning");
 						}
@@ -1871,7 +1629,7 @@ namespace NDCBinderCustomizationPrivate
 					})
 					.ColorAndOpacity_Lambda([StructHandle, GetCurrent, GetBindingProblem]() -> FSlateColor
 					{
-						if (GetBindingProblem() != EBindingProblem::None)
+						if (!GetBindingProblem().IsEmpty())
 						{
 							return FStyleColors::Error;
 						}
@@ -1894,7 +1652,7 @@ namespace NDCBinderCustomizationPrivate
 					})
 					.ColorAndOpacity_Lambda([GetBindingProblem]() -> FSlateColor
 					{
-						return GetBindingProblem() != EBindingProblem::None ? FStyleColors::Error : FSlateColor::UseForeground();
+						return !GetBindingProblem().IsEmpty() ? FStyleColors::Error : FSlateColor::UseForeground();
 					})
 				]
 			]
@@ -1967,87 +1725,6 @@ namespace NDCBinderCustomizationPrivate
 		return Array->GetElement(Index);
 	}
 
-	/**
-	 * Gives a context row an arrow that reverts the whole row, not half of it.
-	 *
-	 * The value of such a field lives in the access context and gets the engine's arrow for free; the
-	 * BINDING lives in another array entirely and had none, so a child that rebound a field could
-	 * revert what the field holds and not what computes it. Same split as copy and paste had, same
-	 * answer: a row is what it holds, and reverting it reverts all of it.
-	 *
-	 * The binding element is found by name at the moment the arrow is used, not captured when the row
-	 * is built, because binding and unbinding add and remove it underneath. The same slot restriction
-	 * as the payload rows applies to it, asked of its own FieldName — a binding the parent does not
-	 * have at all has no counterpart to line up with, so that half stays hidden while the value half
-	 * still works.
-	 *
-	 * The binding is reset FIRST. Writing the value rebuilds the panel under this row and leaves the
-	 * handles it captured answering for a layout that is gone; that is the same ordering that cost a
-	 * round on paste, and it costs nothing to get right here.
-	 *
-	 * FieldHandle is null on a Transient field, which has no value to author and so no property row:
-	 * there the binding is the whole row, and the arrow reverts just that.
-	 */
-	static void BindContextRowResetToDefault(FDetailWidgetRow& Row, const TSharedRef<IPropertyHandle>& StructHandle, TSharedPtr<IPropertyHandle> Rows, FName FieldName, TSharedPtr<IPropertyHandle> FieldHandle)
-	{
-		if (!HasDefaultsToRevertTo(StructHandle))
-		{
-			return;
-		}
-
-		//~ Both halves ask this, so the rule for "the binding can be reverted" is written once.
-		auto BindingToReset = [Rows, FieldName]() -> TSharedPtr<IPropertyHandle>
-		{
-			if (!Rows.IsValid())
-			{
-				return nullptr;
-			}
-			TSharedPtr<IPropertyHandle> RowHandle = FindContextRow(Rows.ToSharedRef(), FieldName);
-			if (!RowHandle.IsValid() || !RowHandle->DiffersFromDefault())
-			{
-				return nullptr;
-			}
-			TSharedPtr<IPropertyHandle> NameHandle = RowHandle->GetChildHandle(GET_MEMBER_NAME_CHECKED(FNDCContextBinding, FieldName));
-			return (NameHandle.IsValid() && !NameHandle->DiffersFromDefault()) ? RowHandle : nullptr;
-		};
-
-		// The FIELD's handle, captured, and never the one the widget hands back. That parameter is the
-		// anchor the widget was built on, which on a Transient row is the whole ContextBindings ARRAY —
-		// and an earlier version of this read it: the arrow then showed on every such row whenever any
-		// binding anywhere differed, and one click ran ResetToDefault on the array, silently throwing
-		// away every context binding the author had made. Both halves name what they act on.
-		const FResetToDefaultOverride ValueAndBinding = FResetToDefaultOverride::Create(
-			FIsResetToDefaultVisible::CreateLambda([BindingToReset, FieldHandle](TSharedPtr<IPropertyHandle>)
-			{
-				const bool bValueDiffers = FieldHandle.IsValid() && FieldHandle->DiffersFromDefault();
-				return bValueDiffers || BindingToReset().IsValid();
-			}),
-			FResetToDefaultHandler::CreateLambda([BindingToReset, FieldHandle](TSharedPtr<IPropertyHandle>)
-			{
-				if (TSharedPtr<IPropertyHandle> BindingRow = BindingToReset())
-				{
-					BindingRow->ResetToDefault();
-				}
-				if (FieldHandle.IsValid() && FieldHandle->DiffersFromDefault())
-				{
-					FieldHandle->ResetToDefault();
-				}
-			}));
-
-		//~ The widget needs a handle to hang on. The field's own where there is one; otherwise the
-		//~ bindings array, which is now only a peg — nothing above reads what it is given.
-		TSharedPtr<IPropertyHandle> Anchor = FieldHandle.IsValid() ? FieldHandle : Rows;
-		if (!Anchor.IsValid())
-		{
-			return;
-		}
-
-		Row.ResetToDefaultContent()
-		[
-			SNew(SResetToDefaultPropertyEditor, Anchor).CustomResetToDefault(ValueAndBinding)
-		];
-	}
-
 	/** What FieldName is bound to, or nothing when it has no row. */
 	static FBoundTo GetContextRowBinding(const TSharedRef<IPropertyHandle>& RowsHandle, FName FieldName)
 	{
@@ -2066,65 +1743,9 @@ namespace NDCBinderCustomizationPrivate
 		return ReadBoundTo(SourceHandle.ToSharedRef(), FuncHandle.ToSharedRef(), FieldHandle.ToSharedRef());
 	}
 
-	/** Binds FieldName, adding its row if this is the first time. */
-	static void SetContextRowBinding(const TSharedRef<IPropertyHandle>& RowsHandle, const UScriptStruct* ContextType, const FProperty* Field, FBoundTo Bound)
+	static void ClearContextRow(TSharedRef<IPropertyHandle> Rows, FName Name)
 	{
-		TSharedPtr<IPropertyHandleArray> Array = RowsHandle->AsArray();
-		if (!Array.IsValid() || !Field)
-		{
-			return;
-		}
-		const FName FieldName = Field->GetFName();
-
-		int32 Index = FindContextRowIndex(RowsHandle, FieldName);
-		if (Index == INDEX_NONE)
-		{
-			uint32 NumBefore = 0;
-			Array->GetNumElements(NumBefore);
-			if (Array->AddItem() != FPropertyAccess::Success)
-			{
-				return;
-			}
-			uint32 NumAfter = 0;
-			Array->GetNumElements(NumAfter);
-			if (NumAfter != NumBefore + 1)
-			{
-				return;
-			}
-			Index = (int32)NumBefore;
-
-			TSharedRef<IPropertyHandle> NewRow = Array->GetElement(Index);
-			if (TSharedPtr<IPropertyHandle> FieldHandle = NewRow->GetChildHandle(GET_MEMBER_NAME_CHECKED(FNDCContextBinding, FieldName)))
-			{
-				FieldHandle->SetValue(FieldName);
-			}
-			// The field's EditCondition, resolved now and stored: metadata does not survive a cooked
-			// build, and the write needs to know which flag to switch on.
-			if (TSharedPtr<IPropertyHandle> FlagHandle = NewRow->GetChildHandle(GET_MEMBER_NAME_CHECKED(FNDCContextBinding, EnableFlagField)))
-			{
-				FlagHandle->SetValue(FNDCBinder::ResolveContextFieldEnableFlag(ContextType, Field));
-			}
-		}
-
-		TSharedRef<IPropertyHandle> Row = Array->GetElement(Index);
-		TSharedPtr<IPropertyHandle> SourceHandle = Row->GetChildHandle(GET_MEMBER_NAME_CHECKED(FNDCContextBinding, Source));
-		TSharedPtr<IPropertyHandle> FuncHandle = Row->GetChildHandle(GET_MEMBER_NAME_CHECKED(FNDCContextBinding, BoundFunction));
-		TSharedPtr<IPropertyHandle> FieldHandle = Row->GetChildHandle(GET_MEMBER_NAME_CHECKED(FNDCContextBinding, BoundEventDataField));
-		if (SourceHandle.IsValid() && FuncHandle.IsValid() && FieldHandle.IsValid())
-		{
-			WriteBoundTo(SourceHandle.ToSharedRef(), FuncHandle.ToSharedRef(), FieldHandle.ToSharedRef(), Bound);
-		}
-	}
-
-	/** Unbinds FieldName by removing its row entirely — an unbound field has no row at all. */
-	static void ClearContextRow(const TSharedRef<IPropertyHandle>& RowsHandle, FName FieldName)
-	{
-		const int32 Index = FindContextRowIndex(RowsHandle, FieldName);
-		TSharedPtr<IPropertyHandleArray> Array = RowsHandle->AsArray();
-		if (Index != INDEX_NONE && Array.IsValid())
-		{
-			Array->DeleteItem(Index);
-		}
+		SetContextSource(Rows, Name, {});
 	}
 
 	/**
@@ -2141,23 +1762,6 @@ namespace NDCBinderCustomizationPrivate
 			&& FNDCBinder::IsSourceAllowedByFieldClasses(Func ? Func->GetReturnProperty() : nullptr, Field);
 	}
 
-	/**
-	 * Context input fields the panel does not offer.
-	 *
-	 * The list is a project setting rather than a list of names in this file, because a bare name is
-	 * wrong in both directions: it under-hides a field of the same nature under a different name on
-	 * someone else's context, and it over-hides a field that merely shares the name. Keying the rule to
-	 * the context type says what was actually meant. What ships is one entry, seeded in the settings
-	 * object's constructor — see UNDCBinderEditorSettings for it, and for why it is there at all.
-	 *
-	 * Still an escape hatch and not a classification: Niagara's metadata knows Input, Output and
-	 * Transient and nothing else, so there is no rule to read. Marking such inputs at the source is what
-	 * would retire the setting.
-	 */
-	bool IsHiddenContextField(const UScriptStruct* ContextType, const FProperty& Field)
-	{
-		return GetDefault<UNDCBinderEditorSettings>()->IsContextFieldHidden(ContextType, Field);
-	}
 
 	/**
 	 * Whether an event data field can drive a context field. Exactly the runtime's own question, asked
@@ -2228,8 +1832,26 @@ void FNDCBinderCustomization::CustomizeChildren(TSharedRef<IPropertyHandle> Stru
 	PropertyUtilities = CustomizationUtils.GetPropertyUtilities();
 	WeakStructHandle = StructPropertyHandle;
 
-	TSet<FName> ChannelVarNames;
-	SyncBindings(StructPropertyHandle, ChannelVarNames);
+	// Inspect without modifying the serialized rows. A channel assignment is an explicit
+	// edit. Later schema changes require the user's sync action.
+	if (SelectionNeedsSync(StructPropertyHandle))
+	{
+		ChildBuilder.AddCustomRow(LOCTEXT("SyncRows", "Sync channel rows"))
+		.WholeRowContent()
+		[
+			SNew(SButton)
+			.Text(LOCTEXT("SyncChannel", "Sync channel rows"))
+			.ToolTipText(LOCTEXT("SyncTip", "Update the channel layout. Authored conflicts stay available for review."))
+			.IsEnabled(!StructPropertyHandle->IsEditConst())
+			.OnClicked_Lambda([StructPropertyHandle, Utilities = PropertyUtilities]()
+			{
+				const FScopedTransaction Transaction(LOCTEXT("SyncTransaction", "Sync NDC channel rows"));
+				FNDCBinderCustomization::SyncBindings(StructPropertyHandle);
+				if (Utilities) { Utilities->RequestForceRefresh(); }
+				return FReply::Handled();
+			})
+		];
+	}
 
 	// A wrong Event Data Type invalidates every binding that took the old struct at once. Say that
 	// here, where the eye lands first, rather than leaving it to be inferred from a column of
@@ -2253,25 +1875,18 @@ void FNDCBinderCustomization::CustomizeChildren(TSharedRef<IPropertyHandle> Stru
 
 	// The payload, kept visibly apart from the access context above: one says what is written, the
 	// other where it goes, and reading them as one list makes neither question easy to answer.
+	const auto PayloadDefaults = MakeShared<FBindingDefaults>(BindingsHandle.ToSharedRef());
 	IDetailGroup& PayloadGroup = ChildBuilder.AddGroup("NDCPayload", LOCTEXT("PayloadGroup", "Payload"), /*bStartExpanded=*/ true);
 
-	// A stale row — one the channel has no variable for, with something bound to it — fails the
-	// compile of the asset carrying it, so this line is here to say why, in the same place the author
-	// is looking when it happens.
-	//
-	// Counted by IsStaleAndDrawn, which is the compiler's own condition rather than an approximation
-	// of it: this line claims a compile failure, so the two have to be the same claim. Two kinds of
-	// stale row are deliberately absent — an unbound one and a context row whose field is gone are
-	// both dropped by the sync, neither being anything an author asked for.
 	int32 NumStale = 0;
-	StructPropertyHandle->EnumerateConstRawData([&NumStale, &ChannelVarNames](const void* RawData, const int32, const int32) -> bool
+	StructPropertyHandle->EnumerateConstRawData([&NumStale](const void* RawData, const int32, const int32) -> bool
 	{
 		if (const FNDCBinder* Writer = static_cast<const FNDCBinder*>(RawData))
 		{
 			int32 Count = 0;
 			for (const FNDCVariableBinding& Row : Writer->GetBindings())
 			{
-				Count += IsStaleAndDrawn(Row, ChannelVarNames) ? 1 : 0;
+				Count += Row.HasAuthoredContent() && !FNDCVariableTarget::DescribeConflict(Writer->GetChannel(), Row).IsEmpty() ? 1 : 0;
 			}
 			NumStale = FMath::Max(NumStale, Count);
 		}
@@ -2285,7 +1900,7 @@ void FNDCBinderCustomization::CustomizeChildren(TSharedRef<IPropertyHandle> Stru
 			SNew(STextBlock)
 			.Text(FText::Format(
 				LOCTEXT("StaleRowsPresentFmt",
-					"{0} row(s) have no variable in this channel, which fails this asset's compile. Restore the variable, or delete the row."),
+					"{0} authored row(s) conflict with the channel. Restore the variable or discard the conflicting source and bind again."),
 				FText::AsNumber(NumStale)))
 			.Font(IDetailLayoutBuilder::GetDetailFont())
 			.ColorAndOpacity(FStyleColors::Error)
@@ -2305,7 +1920,9 @@ void FNDCBinderCustomization::CustomizeChildren(TSharedRef<IPropertyHandle> Stru
 		const FName VarName = Binding->VarName;
 		const ENDCVariableType Type = Binding->Type;
 
-		const bool bStale = IsStaleAndDrawn(*Binding, ChannelVarNames);
+		const FNDCBinder* Writer = GetWriterData(StructPropertyHandle);
+		const FText Conflict = FNDCVariableTarget::DescribeConflict(Writer ? Writer->GetChannel() : nullptr, *Binding);
+		const bool bStale = !Conflict.IsEmpty();
 		const FText TypeText = StaticEnum<ENDCVariableType>()->GetDisplayNameTextByValue((int64)Type);
 
 		FText NameToolTip = FText::Format(LOCTEXT("BindingRowTooltip", "{0} ({1})"), FText::FromName(VarName), TypeText);
@@ -2313,7 +1930,7 @@ void FNDCBinderCustomization::CustomizeChildren(TSharedRef<IPropertyHandle> Stru
 		if (bStale)
 		{
 			NameColor = FStyleColors::Error;
-			NameToolTip = LOCTEXT("StaleRowTooltip", "This variable no longer exists in the channel, so the row writes nothing and fails this asset's compile. It is kept because something was authored on it. Put the variable back and it works again with what it holds, or delete it with the bin at the end of the row.");
+			NameToolTip = Conflict;
 		}
 		else if (Type == ENDCVariableType::Unsupported)
 		{
@@ -2328,7 +1945,10 @@ void FNDCBinderCustomization::CustomizeChildren(TSharedRef<IPropertyHandle> Stru
 
 		FDetailWidgetRow& Row = PayloadGroup.AddWidgetRow();
 		BindRowCopyPaste(Row, BindingHandle, VarName, Type, Binding->EnumDef, /*bPasteAllowed=*/ !bStale && Type != ENDCVariableType::Unsupported);
-		BindRowResetToDefault(Row, StructPropertyHandle, BindingHandle);
+		if (!bStale && Type != ENDCVariableType::Unsupported && Writer && Writer->GetChannel())
+		{
+			Row.OverrideResetToDefault(MakePayloadRowReset(PayloadDefaults, { VarName, Type, Binding->EnumDef }));
+		}
 		Row
 		.FilterString(FText::FromName(VarName))
 		.NameContent()
@@ -2413,7 +2033,11 @@ void FNDCBinderCustomization::CustomizeChildren(TSharedRef<IPropertyHandle> Stru
 								if (FNDCBinder* Writer = static_cast<FNDCBinder*>(RawData))
 								{
 									Writer->GetMutableBindingsUnchecked().RemoveAll(
-										[VarName](const FNDCVariableBinding& Row) { return Row.VarName == VarName; });
+										[Writer, VarName](const FNDCVariableBinding& Row)
+										{
+											return Row.VarName == VarName && !FNDCVariableTarget::DescribeConflict(Writer->GetChannel(), Row).IsEmpty();
+										});
+									Writer->SyncBindingsWithChannel();
 								}
 								return true;
 							});
@@ -2423,7 +2047,7 @@ void FNDCBinderCustomization::CustomizeChildren(TSharedRef<IPropertyHandle> Stru
 								Utilities->RequestForceRefresh();
 							}
 						}),
-						LOCTEXT("RemoveStaleRowTooltip", "Delete this row. It has no variable in this channel, so it writes nothing and fails the asset's compile."))
+						LOCTEXT("RemoveStaleRowTooltip", "Discard this conflicting source and restore the current channel default."))
 				]
 			]
 		];
@@ -2463,52 +2087,23 @@ void FNDCBinderCustomization::CustomizeChildren(TSharedRef<IPropertyHandle> Stru
 	AdvancedGroup.AddPropertyRow(StructPropertyHandle->GetChildHandle(GET_MEMBER_NAME_CHECKED(FNDCBinder, bVisibleToGPU)).ToSharedRef());
 }
 
-void FNDCBinderCustomization::SyncBindings(const TSharedRef<IPropertyHandle>& StructPropertyHandle, TSet<FName>& OutChannelVarNames)
+void FNDCBinderCustomization::SyncBindings(const TSharedRef<IPropertyHandle>& StructPropertyHandle)
 {
-	// Pass 1 (read-only): collect the channel variable names and find out whether there is anything to
-	// sync at all. CustomizeChildren runs on every details refresh, and the notify pair below must not
-	// fire when nothing changes — an unmatched NotifyPreChange would leave the edited object mid-edit.
-	bool bNeedsSync = false;
-	StructPropertyHandle->EnumerateConstRawData([&](const void* RawData, const int32 /*DataIndex*/, const int32 /*NumDatas*/) -> bool
-	{
-		const FNDCBinder* Writer = static_cast<const FNDCBinder*>(RawData);
-		if (!Writer)
-		{
-			return true;
-		}
-
-		if (const UNiagaraDataChannel* Channel = Writer->GetChannel())
-		{
-			for (const FNiagaraDataChannelVariable& Var : Channel->GetVariables())
-			{
-				if (Var.IsValid())
-				{
-					OutChannelVarNames.Add(Var.GetName());
-				}
-			}
-		}
-
-		bNeedsSync |= Writer->NeedsBindingSync();
-		return true;
-	});
-
-	if (!bNeedsSync)
+	if (!NDCBinderCustomizationPrivate::SelectionNeedsSync(StructPropertyHandle))
 	{
 		return;
 	}
-
-	// Pass 2: the rows are rebuilt from the channel in place, so announce it like any other edit —
-	// NotifyPreChange takes the transaction/Modify() snapshot the matching NotifyPostChange needs.
 	StructPropertyHandle->NotifyPreChange();
-	StructPropertyHandle->EnumerateRawData([](void* RawData, const int32 /*DataIndex*/, const int32 /*NumDatas*/) -> bool
+	StructPropertyHandle->EnumerateRawData([](void* Data, int32, int32)
 	{
-		if (FNDCBinder* Writer = static_cast<FNDCBinder*>(RawData))
+		if (auto* Writer = static_cast<FNDCBinder*>(Data))
 		{
 			Writer->SyncBindingsWithChannel();
 		}
 		return true;
 	});
-	StructPropertyHandle->NotifyPostChange(EPropertyChangeType::ArrayAdd);
+	StructPropertyHandle->NotifyPostChange(EPropertyChangeType::ValueSet);
+	StructPropertyHandle->NotifyFinishedChangingProperties();
 }
 
 void FNDCBinderCustomization::BuildEventDataTypeWarningRow(IDetailChildrenBuilder& ChildBuilder, const TSharedRef<IPropertyHandle>& StructPropertyHandle) const
@@ -2602,7 +2197,7 @@ void FNDCBinderCustomization::BuildContextRows(IDetailChildrenBuilder& ChildBuil
 	TSharedRef<IPropertyHandle> Rows = RowsHandle.ToSharedRef();
 
 	TMap<FName, TSharedPtr<IPropertyHandle>> HandleByField;
-	if (Writer->DefaultAccessContext.IsValid())
+	if (Writer->DefaultAccessContext.GetScriptStruct() == ContextType)
 	{
 		InnerHandle->RemoveChildren();
 		for (const TSharedPtr<IPropertyHandle>& ChildHandle : InnerHandle->AddChildStructure(MakeShared<FInstancedStructProvider>(InnerHandle)))
@@ -2617,29 +2212,13 @@ void FNDCBinderCustomization::BuildContextRows(IDetailChildrenBuilder& ChildBuil
 		}
 	}
 
-	// Every bool that is some other field's enable flag — bOverrideLocation, bOverrideSystemToSpawn,
-	// bOverrideCellSize. None of them gets a row: the row that binds the field it gates switches it
-	// on, so a row of its own would be a second way to say the same thing and a way to get it wrong.
-	TSet<FName> EnableFlags;
-	FNDCBinder::ForEachContextInputField(ContextType, [&EnableFlags, ContextType](FProperty& Field)
-	{
-		const FName Flag = FNDCBinder::ResolveContextFieldEnableFlag(ContextType, &Field);
-		if (!Flag.IsNone())
-		{
-			EnableFlags.Add(Flag);
-		}
-	});
-
 	IDetailGroup& ContextGroup = ChildBuilder.AddGroup("NDCAccessContext", LOCTEXT("AccessContextGroup", "Access Context"), /*bStartExpanded=*/ true);
 
-	int32 NumFields = 0;
-	FNDCBinder::ForEachContextInputField(ContextType, [&](FProperty& Field)
+	const auto Descriptions = DescribeContextRows(ContextType, Writer->GetContextBindings());
+	const auto Defaults = MakeShared<FContextDefaults>(Rows, ContextType);
+	for (const FContextRow& Description : Descriptions)
 	{
-		if (EnableFlags.Contains(Field.GetFName()) || IsHiddenContextField(ContextType, Field))
-		{
-			return;
-		}
-		++NumFields;
+		FProperty& Field = *Description.Field;
 
 		FProperty* FieldPtr = &Field;
 		const FName FieldName = Field.GetFName();
@@ -2705,7 +2284,7 @@ void FNDCBinderCustomization::BuildContextRows(IDetailChildrenBuilder& ChildBuil
 		//
 		// Nothing is marked for a gate the panel cannot hold — a Transient one has no handle and no
 		// checkbox, so there was never a choice to disagree with, and the write sets it itself.
-		const FName EnableFlag = FNDCBinder::ResolveContextFieldEnableFlag(ContextType, FieldPtr);
+		const FName EnableFlag = Description.Checkbox;
 		TSharedPtr<IPropertyHandle> FlagHandle = EnableFlag.IsNone() ? nullptr : HandleByField.FindRef(EnableFlag);
 
 		TFunction<bool()> IsGateOpen = [FlagHandle]()
@@ -2738,7 +2317,12 @@ void FNDCBinderCustomization::BuildContextRows(IDetailChildrenBuilder& ChildBuil
 		//~ Named rather than written into the call below, because the row's own Paste sets a binding the
 		//~ same way the menu does and must not do it by a second route.
 		const TFunction<void(FBoundTo)> OnPickBinding =
-			[Rows, ContextType, FieldPtr](FBoundTo Bound) { SetContextRowBinding(Rows, ContextType, FieldPtr, Bound); };
+			[Rows, FieldName](FBoundTo Bound)
+			{
+				SetContextSource(Rows, FieldName, Bound.IsEventData()
+					? FNDCContextBinding::MakeFromEventData(FieldName, Bound.Name)
+					: FNDCContextBinding::Make(FieldName, Bound.Name));
+			};
 
 		TSharedRef<SWidget> BindButton = MakeBindButton(
 			StructPropertyHandle,
@@ -2752,22 +2336,60 @@ void FNDCBinderCustomization::BuildContextRows(IDetailChildrenBuilder& ChildBuil
 			GetFieldReturnPinType(FieldPtr),
 			FieldPtr);
 
-		TSharedPtr<IPropertyHandle> FieldHandle = HandleByField.FindRef(FieldName);
+		TSharedPtr<IPropertyHandle> FieldHandle = Description.Mode == EContextMode::Native ? HandleByField.FindRef(FieldName) : nullptr;
 		IDetailPropertyRow* PropRow = FieldHandle.IsValid()
 			? &ContextGroup.AddPropertyRow(FieldHandle.ToSharedRef())
 			: nullptr;
 
 		if (!PropRow)
 		{
-			// No property row for this field. Nothing is lost that could have been authored — the row
-			// still binds — so say where the value comes from instead of leaving an empty cell.
-			//
-			// And because there is no property row, nothing gives this one a context menu either: its
-			// Copy and Paste were greyed with nothing behind them. The binding is all this row has, so
-			// the binding is what they carry.
 			FDetailWidgetRow& TransientRow = ContextGroup.AddWidgetRow();
-			BindBindingCopyPaste(TransientRow, GetCurrent, OnPickBinding);
-			BindContextRowResetToDefault(TransientRow, StructPropertyHandle, Rows, FieldName, /*FieldHandle=*/ nullptr);
+			TransientRow.OverrideResetToDefault(MakeContextRowReset(Defaults, FieldName));
+			TSharedPtr<SWidget> Input;
+			if (Description.Mode == EContextMode::Boolean)
+			{
+				const bool bDefault = Defaults->NativeBool(FieldName).GetValue();
+				auto Read = [Rows, FieldName, bDefault]() { return ReadContextBool(Rows, FieldName, bDefault); };
+				auto Set = [Defaults, FieldName](bool bValue) { Defaults->SetBool(FieldName, bValue); };
+				Input = SNew(SCheckBox)
+					.IsEnabled_Lambda([IsBound, Rows]() { return !IsBound() && !Rows->IsEditConst(); })
+					.IsChecked_Lambda(Read)
+					.OnCheckStateChanged_Lambda([Set](ECheckBoxState State) { Set(State == ECheckBoxState::Checked); });
+				TransientRow.CopyAction(FUIAction(FExecuteAction::CreateLambda([GetCurrent, Read]()
+				{
+					const FBoundTo Current = GetCurrent();
+					if (Current.IsBound())
+					{
+						FPlatformApplicationMisc::ClipboardCopy(*MakeBindingText(Current));
+					}
+					else if (Read() != ECheckBoxState::Undetermined)
+					{
+						FPlatformApplicationMisc::ClipboardCopy(Read() == ECheckBoxState::Checked ? TEXT("True") : TEXT("False"));
+					}
+				})));
+				TransientRow.PasteAction(FUIAction(FExecuteAction::CreateLambda([Set, OnPickBinding]()
+				{
+					FString Text;
+					FPlatformApplicationMisc::ClipboardPaste(Text);
+					if (const FBoundTo Source = ParseBindingText(Text); Source.IsBound())
+					{
+						OnPickBinding(Source);
+					}
+					else if (Text == TEXT("True") || Text == TEXT("False"))
+					{
+						Set(Text == TEXT("True"));
+					}
+				})));
+			}
+			else
+			{
+				BindBindingCopyPaste(TransientRow, GetCurrent, OnPickBinding);
+				Input = SNew(STextBlock)
+					.Visibility_Lambda([IsBound]() { return IsBound() ? EVisibility::Collapsed : EVisibility::Visible; })
+					.Text(LOCTEXT("ContextFieldNoEditor", "Bind to compute per write"))
+					.Font(IDetailLayoutBuilder::GetDetailFont())
+					.ColorAndOpacity(FSlateColor::UseSubduedForeground());
+			}
 			TransientRow
 			.FilterString(Field.GetDisplayNameText())
 			.NameContent()
@@ -2785,17 +2407,13 @@ void FNDCBinderCustomization::BuildContextRows(IDetailChildrenBuilder& ChildBuil
 				.FillWidth(1.f)
 				.VAlign(VAlign_Center)
 				[
-					SNew(STextBlock)
-					.Visibility_Lambda([IsBound]() { return IsBound() ? EVisibility::Collapsed : EVisibility::Visible; })
-					.Text(LOCTEXT("ContextFieldNoEditor", "not set — bind to compute it per write"))
-					.Font(IDetailLayoutBuilder::GetDetailFont())
-					.ColorAndOpacity(FSlateColor::UseSubduedForeground())
+					Input.ToSharedRef()
 				]
 				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(6.f, 0.f, 0.f, 0.f) [ GateWarning ]
 				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(6.f, 0.f, 0.f, 0.f) [ RequiredToggle ]
 				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(6.f, 0.f, 0.f, 0.f) [ BindButton ]
 			];
-			return;
+			continue;
 		}
 
 		// The native widgets, kept rather than reimplemented: the value editor for a context field is
@@ -2827,7 +2445,22 @@ void FNDCBinderCustomization::BuildContextRows(IDetailChildrenBuilder& ChildBuil
 		// the field copied like any property — because of those lines doing nothing, not because of
 		// them doing something. Binding real actions here turns that fallback off, so anything not
 		// implemented here is simply gone, as the field's values briefly were.
-		BindContextRowResetToDefault(Row, StructPropertyHandle, Rows, FieldName, FieldHandle);
+		const auto Reset = MakeContextRowReset(Defaults, FieldName, DefaultContextHandle, EnableFlag);
+		Row.OverrideResetToDefault(Reset);
+		if (!EnableFlag.IsNone())
+		{
+			// The row toolbar disables its actions with the value editor. Reset owns
+			// the inline switch too, so it must remain usable when that switch is off.
+			Row.ResetToDefaultContent()
+			[
+				SNew(SResetToDefaultPropertyEditor, nullptr)
+				.CustomResetToDefault(Reset)
+				.IsEnabled_Lambda([Utilities = PropertyUtilities]()
+				{
+					return Utilities && Utilities->IsPropertyEditingEnabled();
+				})
+			];
+		}
 
 		Row.CopyAction(FUIAction(FExecuteAction::CreateLambda([GetCurrent, FieldHandle]()
 		{
@@ -2868,6 +2501,7 @@ void FNDCBinderCustomization::BuildContextRows(IDetailChildrenBuilder& ChildBuil
 					return;
 				}
 
+				const FScopedTransaction Transaction(LOCTEXT("PasteContext", "Paste NDC context value"));
 				if (GetCurrent().IsBound())
 				{
 					ClearContextRow(Rows, FieldName);
@@ -2913,9 +2547,35 @@ void FNDCBinderCustomization::BuildContextRows(IDetailChildrenBuilder& ChildBuil
 			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(6.f, 0.f, 0.f, 0.f) [ RequiredToggle ]
 			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(6.f, 0.f, 0.f, 0.f) [ BindButton ]
 		];
-	});
+	}
 
-	if (NumFields == 0)
+	TSet<FName> Seen;
+	for (const FNDCContextBinding& Binding : Writer->GetContextBindings())
+	{
+		const FName Name = Binding.FieldName;
+		const FProperty* Field = ContextType->FindPropertyByName(Name);
+		const bool bDuplicate = Seen.Contains(Name);
+		Seen.Add(Name);
+		if (!bDuplicate && Field && Field->HasMetaData(TEXT("NDCAccessContextInput"))
+			&& (Binding.Source != ENDCValueSource::Constant || (Field->IsA<FBoolProperty>() && Field->HasAnyPropertyFlags(CPF_Transient))))
+		{
+			continue;
+		}
+		ContextGroup.AddWidgetRow()
+		.NameContent()[ SNew(STextBlock).Text(FText::FromName(Name)).ColorAndOpacity(FStyleColors::Error) ]
+		.ValueContent()
+		[
+			SNew(SButton)
+			.Text(LOCTEXT("DiscardInvalidSource", "Discard invalid context source"))
+			.OnClicked_Lambda([Rows, Name, Utilities = PropertyUtilities]()
+			{
+				ClearContextRow(Rows, Name);
+				if (Utilities) { Utilities->RequestForceRefresh(); }
+				return FReply::Handled();
+			})
+		];
+	}
+	if (Descriptions.IsEmpty())
 	{
 		ContextGroup.AddWidgetRow()
 		.WholeRowContent()
@@ -3066,36 +2726,7 @@ void FNDCBinderCustomization::OnChannelPropertyChanged()
 	bRefreshing = true;
 	if (TSharedPtr<IPropertyHandle> StructHandle = WeakStructHandle.Pin())
 	{
-		TSet<FName> Unused;
-		SyncBindings(StructHandle.ToSharedRef(), Unused);
-
-		// An explicit channel switch drops the rows that have no variable in the new channel —
-		// their stored values are meaningless for it. (Removing a variable from the SAME channel
-		// keeps the stale row; only a switch prunes.) Same as in SyncBindings: ask first, so the
-		// notify pair only wraps a real edit.
-		bool bHasStale = false;
-		StructHandle->EnumerateConstRawData([&bHasStale](const void* RawData, int32 /*DataIndex*/, int32 /*NumDatas*/) -> bool
-		{
-			if (const FNDCBinder* Writer = static_cast<const FNDCBinder*>(RawData))
-			{
-				bHasStale |= Writer->HasStaleBindings();
-			}
-			return true;
-		});
-
-		if (bHasStale)
-		{
-			StructHandle->NotifyPreChange();
-			StructHandle->EnumerateRawData([](void* RawData, int32 /*DataIndex*/, int32 /*NumDatas*/) -> bool
-			{
-				if (FNDCBinder* Writer = static_cast<FNDCBinder*>(RawData))
-				{
-					Writer->PruneStaleBindings();
-				}
-				return true;
-			});
-			StructHandle->NotifyPostChange(EPropertyChangeType::ArrayRemove);
-		}
+		SyncBindings(StructHandle.ToSharedRef());
 	}
 	if (PropertyUtilities.IsValid())
 	{

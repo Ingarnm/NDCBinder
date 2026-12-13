@@ -42,16 +42,8 @@ struct FNiagaraTypeDefinition;
 //~  - The binding rows say BlueprintInternalUseOnly, which UHT expands to BlueprintType AND
 //~    BlueprintInternalUseOnly — a replacement for the former, not an addition to it. They keep
 //~    working on pins and leave variable types, Make, Break, split and Promote to Variable.
-//~  - The writer keeps BlueprintType, because a Blueprint owning one is a supported case. It blocks
-//~    only the graph-assembly half: DisableSplitPin, plus HasNativeMake/HasNativeBreak that name
-//~    nothing. CanBeMade and CanBeBroken bail on the mere presence of that metadata without ever
-//~    resolving the path, so the generic node never reaches the menu, and the lookup that would
-//~    offer a native one instead finds no function and quietly offers nothing. Every engine use of
-//~    HasNativeMake names a real function; naming nothing is this plugin's own use of the same gate,
-//~    which is why it is spelled out here. UHT does check the value is a well-formed long path name
-//~    — existence it does not check — so the sentinel has to look like one. ScriptDefaultMake and
-//~    ScriptDefaultBreak tell PythonScriptPlugin to use its default struct construction/access instead
-//~    of resolving those sentinel paths and logging LogPython errors after PostEngineInit.
+//~  - The writer keeps BlueprintType and disables pin splitting. The editor module filters
+//~    only generic Make and Break actions for the writer struct.
 //~
 //~ All of this gates editor menus, not the runtime: a node someone already placed keeps compiling.
 //~ NDCBinder.Editor.GraphSurface pins all three cases so they stay this way.
@@ -146,27 +138,13 @@ enum class ENDCBindingRejection : uint8
 };
 
 /**
- * How a bound function's event data parameter is handed over — which is what one call costs.
- *
- * The whole difference is whether the struct has to be copied. A const reference does not: the call
- * hands the callee a bitwise alias of the caller's value and ProcessEvent neither copies it back nor
- * destroys it, so the cost is a memcpy of the struct's own bytes. A by-value parameter is a deep copy
- * per call — for an event data struct that owns heap data (tag containers, arrays) that is a malloc
- * per member, per call, for a value nothing is allowed to change.
- *
- * A Blueprint parameter is by value unless its pin says otherwise, so the shape the write path wants
- * is one the editor has to author deliberately; see NDCBinderCustomization's generated pin.
+ * Supported getters take the event by value or const reference. Both use an owned
+ * parameter copy. Mutable references would imply write-back and are rejected.
  */
 enum class ENDCEventDataPassing : uint8
 {
-	/** Copied into the call, deeply. Legal, and what a Blueprint pin gives by default. */
 	ByValue = 0,
-	/** `const FEventData&` — aliased, not copied. What the write path wants. */
 	ByConstReference,
-	/**
-	 * A reference the callee may write through. Refused as a binding: a binding is a read, and the
-	 * alias would let it reach past the value it was asked for into the thing that produced it.
-	 */
 	ByMutableReference,
 };
 
@@ -186,7 +164,7 @@ enum class ENDCEventDataPassing : uint8
 struct FNDCBoundFunctionCache
 {
 	/** True when this cache already has an answer for exactly these inputs; OutFunction is then it, possibly null. */
-	bool TryGet(const UClass* OwnerClass, FName FunctionName, const UScriptStruct* EventDataType, ENDCVariableType ValueType, const UEnum* ValueEnum, UFunction*& OutFunction, const UStruct* FieldOwnerStruct = nullptr) const
+	bool TryGet(const UClass* OwnerClass, FName FunctionName, const UScriptStruct* EventDataType, ENDCVariableType ValueType, const UEnum* ValueEnum, UFunction*& OutFunction, const UStruct* FieldOwnerStruct = nullptr, FName FieldName = NAME_None) const
 	{
 		if (OwnerClass
 			&& CachedClass.Get() == OwnerClass
@@ -197,7 +175,7 @@ struct FNDCBoundFunctionCache
 #if WITH_EDITOR
 			&& CachedValueEnumWeak.Get() == ValueEnum
 #endif
-			&& CachedFieldOwnerStruct.Get() == FieldOwnerStruct
+			&& CachedFieldOwnerStruct.Get() == FieldOwnerStruct && CachedTargetName == FieldName
 			&& IsRememberedFunctionStillOwnedBy(OwnerClass))
 		{
 #if WITH_EDITOR
@@ -222,7 +200,7 @@ struct FNDCBoundFunctionCache
 	}
 
 	/** Remembers the answer. A null Function is cached too — a broken binding stays cheap to skip. */
-	void Store(const UClass* OwnerClass, FName FunctionName, const UScriptStruct* EventDataType, ENDCVariableType ValueType, const UEnum* ValueEnum, UFunction* Function, const UStruct* FieldOwnerStruct = nullptr) const
+	void Store(const UClass* OwnerClass, FName FunctionName, const UScriptStruct* EventDataType, ENDCVariableType ValueType, const UEnum* ValueEnum, UFunction* Function, const UStruct* FieldOwnerStruct = nullptr, FName FieldName = NAME_None) const
 	{
 		CachedClass = OwnerClass;
 		CachedFunctionName = FunctionName;
@@ -233,6 +211,7 @@ struct FNDCBoundFunctionCache
 		CachedValueEnumWeak = ValueEnum;
 #endif
 		CachedFieldOwnerStruct = FieldOwnerStruct;
+		CachedTargetName = FieldName;
 		CachedFunction = Function;
 		bCachedMiss = (Function == nullptr);
 	}
@@ -278,6 +257,7 @@ private:
 	 * Null for bindings that target no field.
 	 */
 	mutable TWeakObjectPtr<const UStruct> CachedFieldOwnerStruct;
+	mutable FName CachedTargetName;
 	/** Weak so a collected function reads back as null instead of dangling; see IsRememberedFunctionStillOwnedBy. */
 	mutable TWeakObjectPtr<UFunction> CachedFunction;
 	/** Distinguishes "remembered that there is no usable function" from "remembered one that has gone". */
@@ -548,19 +528,22 @@ struct NDCBINDER_API FNDCVariableBinding
 	static FNiagaraTypeDefinition NiagaraTypeFromVariableType(ENDCVariableType Type);
 };
 
-/**
- * One field of the access context, computed per write by a function on the owning object.
- *
- * The context is authored as a value in the details panel (FNDCBinder::DefaultAccessContext);
- * a row here overrides one of its fields for the duration of a write. Rows are sparse — a field only
- * has one once something is bound to it, and unbinding removes it again — so an unbound field costs
- * nothing at all, not even a skipped iteration.
- *
- * This is what replaced binding the context as a whole. A whole-context function had to know the
- * context type, construct or fill one, and get every field right including the ones it did not care
- * about; a field row states the one thing that actually varies and leaves the rest to the authored
- * value. It is also the only shape a Blueprint can express purely, which the fill shape could not.
- */
+/** Logical destination before Niagara normalizes enum storage to integers. */
+struct NDCBINDER_API FNDCVariableTarget
+{
+	FName Name;
+	ENDCVariableType Type = ENDCVariableType::Unsupported;
+	UEnum* Enum = nullptr;
+
+	static FNDCVariableTarget FromVariable(FName Name, const FNiagaraTypeDefinition& Type);
+	bool Matches(const FNDCVariableBinding& Row) const;
+	static bool Find(const UNiagaraDataChannel* Channel, const FNDCVariableBinding& Row, FNDCVariableTarget& OutTarget);
+#if WITH_EDITOR
+	static FText DescribeConflict(const UNiagaraDataChannel* Channel, const FNDCVariableBinding& Row);
+#endif
+};
+
+/** One sparse context source. An absent row leaves the context's default intact. */
 USTRUCT(BlueprintInternalUseOnly)
 struct NDCBINDER_API FNDCContextBinding
 {
@@ -576,15 +559,6 @@ struct NDCBINDER_API FNDCContextBinding
 	FNDCFieldCache EventFieldCache;
 
 	/**
-	 * EnableFlagField resolved against the access context type (transient; see FNDCFieldCache).
-	 *
-	 * Holds the flag only when the write is the thing that may set it — a Transient bool, which has no
-	 * checkbox and so no author. Every other answer (no flag, not a bool, authorable) is remembered as
-	 * null, which folds the whole question into one pointer test on the write path.
-	 */
-	FNDCFieldCache TransientFlagCache;
-
-	/**
 	 * The context field this row drives, named as it is declared. Only fields Niagara marks with
 	 * NDCAccessContextInput are offered: the rest are the channel's answers back to the caller, and
 	 * writing them would be talking over it.
@@ -592,12 +566,21 @@ struct NDCBINDER_API FNDCContextBinding
 	UPROPERTY(VisibleAnywhere, Category = "NDC")
 	FName FieldName;
 
-	/**
-	 * Where this row's value comes from. Never Constant: a row exists only because something is bound
-	 * to its field, and the constant is the value authored on the context itself.
-	 */
+	/** A constant belongs here only for a transient boolean input. */
 	UPROPERTY(EditAnywhere, Category = "NDC")
 	ENDCValueSource Source = ENDCValueSource::Function;
+
+	UPROPERTY(EditAnywhere, Category = "NDC")
+	bool bBoolValue = false;
+
+	static FNDCContextBinding MakeBool(FName Name, bool bValue)
+	{
+		FNDCContextBinding Row;
+		Row.FieldName = Name;
+		Row.Source = ENDCValueSource::Constant;
+		Row.bBoolValue = bValue;
+		return Row;
+	}
 
 	/**
 	 * Function on the owning object returning this field's type: `T Func()` or
@@ -629,30 +612,11 @@ struct NDCBINDER_API FNDCContextBinding
 	UPROPERTY(EditAnywhere, Category = "NDC")
 	bool bRequired = false;
 
-	/**
-	 * The bool field this row's field is gated behind, or None.
-	 *
-	 * Some context fields are inert until a separate bool says to use them — SystemToSpawn does
-	 * nothing until bOverrideSystemToSpawn is set, Location nothing until bOverrideLocation is.
-	 *
-	 * The write sets it only when it is Transient, i.e. when it cannot be authored at all: such a
-	 * flag has no checkbox in the panel, so the write is the only thing that could ever set it. An
-	 * authorable one is the author's switch and is left exactly as they set it — the editor marks a
-	 * row bound against a clear gate rather than overruling the checkbox, because a switch that
-	 * silently does not mean what it shows is worse than one that is simply off.
-	 *
-	 * Stored rather than re-read, because the metadata half of the resolution is editor-only. Kept
-	 * current by SyncBindingsWithChannel, so a row authored before the pairing was understood, or
-	 * against a context that has since changed, picks up the right flag.
-	 */
-	UPROPERTY(VisibleAnywhere, Category = "NDC")
-	FName EnableFlagField;
-
 	/** Builds a function-sourced context row (used for native defaults, as MakeFunctionBinding is). */
-	static FNDCContextBinding Make(FName InFieldName, FName InFunction, bool bInRequired = false, FName InEnableFlagField = NAME_None);
+	static FNDCContextBinding Make(FName InFieldName, FName InFunction, bool bInRequired = false);
 
 	/** The same, sourced from a field of the writer's EventDataType instead of a function. */
-	static FNDCContextBinding MakeFromEventData(FName InFieldName, FName InEventDataField, bool bInRequired = false, FName InEnableFlagField = NAME_None);
+	static FNDCContextBinding MakeFromEventData(FName InFieldName, FName InEventDataField, bool bInRequired = false);
 };
 
 /**
@@ -664,9 +628,9 @@ struct NDCBINDER_API FNDCContextBinding
  * the buffer is what makes it possible to resolve each row to an index once and write through that.
  *
  * Non-copyable and scope-bound: it holds a slice of the channel's buffer and a place on the write
- * guard's stack, and both end when it does. Declare it in the frame that writes, never store it.
+ * guard, and both end when it does. Declare it in the frame that writes, never store it.
  */
-struct NDCBINDER_API FNDCWriteScope : public FNDCWriterBase
+struct NDCBINDER_API FNDCWriteScope : private FNDCWriterBase
 {
 	FNDCWriteScope() = default;
 	~FNDCWriteScope();
@@ -675,7 +639,7 @@ struct NDCBINDER_API FNDCWriteScope : public FNDCWriterBase
 	FNDCWriteScope& operator=(const FNDCWriteScope&) = delete;
 
 	/** True between a successful BeginWrite and the End that releases it. */
-	bool IsWriting() const { return bGuardHeld; }
+	bool IsWriting() const { return Data.IsValid(); }
 
 	/** Releases the buffer and the guard. Idempotent; the destructor calls it. */
 	void End();
@@ -689,8 +653,8 @@ struct NDCBINDER_API FNDCWriteScope : public FNDCWriterBase
 private:
 	friend struct FNDCBinder;
 
-	/** Whether this scope currently occupies a slot on the write guard's stack. */
-	bool bGuardHeld = false;
+	const struct FNDCBinder* Binder = nullptr;
+	const UNiagaraDataChannel* GuardedChannel = nullptr;
 };
 
 /**
@@ -715,9 +679,7 @@ private:
  * event data field or bound function. Rows added for variables that no longer exist are kept (never
  * destructive) and skipped at write time.
  */
-USTRUCT(BlueprintType, meta = (DisableSplitPin, ScriptDefaultMake, ScriptDefaultBreak,
-	HasNativeMake = "/Script/NDCBinder.NDCBinderLibrary.NoMakeNode",
-	HasNativeBreak = "/Script/NDCBinder.NDCBinderLibrary.NoBreakNode"))
+USTRUCT(BlueprintType, meta = (DisableSplitPin))
 struct NDCBINDER_API FNDCBinder
 {
 	GENERATED_BODY()
@@ -865,6 +827,7 @@ public:
 	static FName GetContextBindingsPropertyName() { return GET_MEMBER_NAME_CHECKED(FNDCBinder, ContextBindings); }
 
 
+private:
 	//~ The channel writer wants its debug source as an FString, and the owner's name does not change
 	//~ between writes, so it is built once per owner rather than per write. Transient, like the
 	//~ function caches.
@@ -880,14 +843,16 @@ public:
 	mutable bool bDebugNameCached = false;
 #endif
 
-	//~ One buffer index per row, parallel to Bindings, and the channel layout they were resolved
-	//~ against. Writing a row by name costs a walk of the channel's variables inside Niagara, per row
-	//~ per write; the answer only changes when the channel's layout does, and the layout is what the
-	//~ shared pointer here holds it against. Both members copy by value, so a copied writer carries a
-	//~ cache that is either still correct or stops matching — the same bargain as every other cache
-	//~ on this struct. Transient, like those; never serialized.
+	// The same layout may be used with different targets after a reorder or an edit.
 	mutable FNiagaraDataChannelLayoutInfoPtr CachedLayout;
+	mutable TArray<FNDCVariableTarget> CachedTargets;
 	mutable TArray<int32> VarOffsets;
+	bool TargetsMatch() const;
+	void ResolveVarOffsets(const FNiagaraDataChannelLayoutInfoPtr& Layout) const;
+
+public:
+	/** Read-only buffer indices for diagnostics and consumers of the manual write API. */
+	TConstArrayView<int32> GetVariableOffsets() const;
 
 	/** Resolved runtime channel, or nullptr when DataChannel is unset. */
 	UNiagaraDataChannel* GetChannel() const;
@@ -936,7 +901,7 @@ public:
 	 *  - every ContextBindings row then overrides its field with what its bound function answers;
 	 *  - a required row answering null declines the write — false;
 	 *  - a non-required row answering null leaves the authored value alone;
-	 *  - a gated field's flag is set only when it is Transient and so could not have been authored.
+	 *  - each row writes only its own field, including transient boolean constants.
 	 *
 	 * With no rows bound the context is exactly what the panel shows. The writer cannot read a
 	 * position out of an arbitrary event data struct and will not invent one, so a channel that
@@ -953,17 +918,8 @@ public:
 	 */
 	static void ForEachContextInputField(const UScriptStruct* ContextType, TFunctionRef<void(FProperty&)> Body);
 
-	/**
-	 * The bool input field Field is gated behind — its EditCondition, or the bOverride<Field>
-	 * convention where there is none — or None.
-	 *
-	 * Editor-only, and asked once: a row stores the answer (FNDCContextBinding::EnableFlagField) when
-	 * it is created or re-synced, because the question is answered from metadata and the write has to
-	 * work in a cooked build. Whatever it returns is a bool this context declares as an input; a
-	 * compound EditCondition ("bA && bB") names no single flag, so it resolves nothing of its own and
-	 * takes the convention like a field that stated nothing.
-	 */
 #if WITH_EDITOR
+	/** A persistent input explicitly named by a simple boolean EditCondition. */
 	static FName ResolveContextFieldEnableFlag(const UScriptStruct* ContextType, const FProperty* Field);
 #endif
 
@@ -1051,13 +1007,7 @@ public:
 	static bool GetBoundFunctionEventDataStruct(const UFunction* Func, UScriptStruct*& OutEventDataStruct);
 
 	/**
-	 * How Parm is passed, from its flags alone.
-	 *
-	 * One rule with three readers, which is why it is here rather than spelled out at each of them:
-	 * the call path aliases exactly ByConstReference and deep-copies the rest, the signature check
-	 * above refuses exactly ByMutableReference, and the editor test asserts that the parameter it
-	 * generates comes out ByConstReference. Written as three separate flag expressions, the first two
-	 * agreed only by inspection and the third could not be written at all.
+	 * Classify a reflected parameter for signature validation and generated Blueprint pins.
 	 */
 	static ENDCEventDataPassing GetEventDataPassing(const FProperty* Parm);
 
@@ -1148,7 +1098,7 @@ public:
 	 * Low-level write with an already-built AccessContext: creates a single-element writer on the
 	 * channel and writes every binding at index 0. Function-sourced bindings are resolved on
 	 * FunctionOwner (usually the owning cue/ability CDO), whose name is also the writer's debug
-	 * source. An invalid AccessContext skips the write. Returns the writer, nullptr on failure/skip.
+	 * source. Returns false on failure or an invalid context.
 	 *
 	 * AccessContext is taken by mutable reference because the channel writes back through it: after
 	 * the call it carries the handler systems this write spawned or joined (SpawnedSystems), and on a
@@ -1166,30 +1116,12 @@ public:
 	 * The scope holds the destination buffer and the channel's write guard until it is destroyed, so
 	 * declare it in the frame that does the writing and let it end there.
 	 *
-	 * WHY THIS IS HERE WITH NO CALLER IN THE GAME. It is worth 2.5x on eight elements — everything a
-	 * write pays before the first value moves is paid once instead of eight times, measured — but the
-	 * saving is only available to a caller holding all N payloads at once, and a GameplayCue is
-	 * executed once per hit with no way to carry an array of them. Nothing in this project is shaped
-	 * to use it yet; a shotgun's pellets written from the ability that fired them would be. Kept
-	 * rather than removed because the measurement says what it is worth and the end-to-end test keeps
-	 * it honest: NDCBinder.Write.EndToEnd drives exactly this pair, two elements with different event
-	 * data, and is the only thing that proves the per-element form carries it.
+	 * Open scopes cannot be reused or shared between binders. Close them on the game thread.
 	 */
 	bool BeginWrite(FNDCWriteScope& Scope, UWorld* World, FNDCAccessContextInst& AccessContext, int32 Count, const UObject* DebugNameOwner) const;
 
-	/** Writes every binding at Index into an open scope. Rows whose variable the channel no longer has are skipped. */
+	/** Writes only within [0, Count) of this binder's own open scope. Invalid indices run no getters. */
 	void WriteBindings(FNDCWriteScope& Scope, int32 Index, const UObject* FunctionOwner, FConstStructView EventData) const;
-
-	/**
-	 * Fills VarOffsets with one buffer index per row, resolved against the channel's current layout.
-	 *
-	 * A row's own type is checked against the layout's, exactly as FindVariableBuffer does per write —
-	 * the same decision, made once — and a row the layout has no place for keeps INDEX_NONE and is
-	 * skipped. Driven by BeginWrite whenever the cached layout stops matching the channel's; public
-	 * because the equivalence it claims is worth being able to check against FindVariableBuffer
-	 * directly, which is what the test for it does.
-	 */
-	void ResolveVarOffsets(const FNiagaraDataChannelLayoutInfoPtr& Layout) const;
 
 #if WITH_EDITOR
 	/**
@@ -1217,81 +1149,27 @@ public:
 	 */
 	EDataValidationResult ValidateBindings(const UClass* OwnerClass, const FString& WriterName, FDataValidationContext& Context) const;
 
-	/**
-	 * Ensures one binding row per channel variable: adds missing rows (as constants) and refreshes
-	 * types/enum defs of existing rows. Reorders rows to the channel's variable order; rows for
-	 * variables that no longer exist keep their data at the end. Also retypes DefaultAccessContext to
-	 * the channel's context type. Returns true when anything changed.
-	 *
-	 * Context rows are not reconciled as a set: they are sparse and authored one at a time, so a row
-	 * whose field the new context type does not have is kept, reported stale, and skipped at write
-	 * time, the same as a payload row for a departed variable. Each row's EnableFlagField is
-	 * re-resolved, though, so it never goes stale against the context it is being written into.
-	 */
+	/** Explicitly reconcile the layout. Preserve authored conflicts until discarded. */
 	bool SyncBindingsWithChannel();
-
-	/**
-	 * Removes every row this channel has no place for: a payload row whose variable is gone, and an
-	 * access context row whose field the context type does not have. Returns true when anything was
-	 * removed.
-	 *
-	 * Run automatically on an explicit DataChannel switch, where the old rows' values are meaningless
-	 * for the new channel. Removing a variable from the SAME channel does NOT prune: the row is kept,
-	 * shown stale and skipped at write time, because an author who deletes a variable by accident
-	 * should find their row waiting when they put it back. The panel offers this as a button once
-	 * there is something to remove, which is how that keeping stays a choice rather than a dead end.
-	 */
-	bool PruneStaleBindings();
-
-	//~ Dry runs of the two above. A details panel syncs on every refresh, so it needs to know whether
-	//~ there is a real edit before announcing one: an unmatched NotifyPreChange leaves the owning
-	//~ object mid-edit (an actor's components stay unregistered, waiting for the PostEditChange).
 	bool NeedsBindingSync() const;
+
+	/** Explicit removal only. Clearing or switching the channel never discards authored rows. */
+	bool PruneStaleBindings();
 	bool HasStaleBindings() const;
-
-	/**
-	 * How many rows PruneStaleBindings would remove, which is what a channel SWITCH drops: every row
-	 * the new channel has no place for, bound or not, payload or context.
-	 *
-	 * Not the count the panel shows. That one is the compiler's condition — a stale row with a binding
-	 * on it — because the line it labels claims a compile failure. See IsBindingStale.
-	 */
 	int32 CountStaleBindings() const;
-
-	/**
-	 * The names of the assigned channel's variables, empty when there is no channel.
-	 *
-	 * Gathered once and handed to IsBindingStale per row, so that the rule behind a greyed row in the
-	 * panel, the error the compiler raises and the removal PruneStaleBindings performs are the same
-	 * sentence rather than three readings of it.
-	 */
-	TSet<FName> GetChannelVariableNames() const;
-
-	/**
-	 * True when the channel has no variable this row could write to.
-	 *
-	 * False for an empty name set, that being the answer to "judged against what?" — an unassigned
-	 * channel reads back no names, and without this every row would go stale the moment the channel
-	 * was cleared. The panel and the validator both ask through here so they cannot disagree about
-	 * that; the removal paths guard on the channel pointer instead, being reached only with one.
-	 */
-	static bool IsBindingStale(const FNDCVariableBinding& Row, const TSet<FName>& ChannelVariableNames);
 #endif
 
 private:
-	/**
-	 * The body of a write, without the re-entrancy guard: creates the writer and fills the rows.
-	 * WriteToChannel arms the guard earlier than WriteWithContext can — it borrows the channel's
-	 * shared scratch context before any author code runs — so it needs a form that does not re-check.
-	 */
-	bool WriteContextAndBindings(UWorld* World, FNDCAccessContextInst& AccessContext, const UObject* FunctionOwner, TConstArrayView<FConstStructView> EventData) const;
-
-	//~ The unchecked forms of the two public entry points below them. A write that already holds the
-	//~ channel's scope has answered every question those forms ask, and one of the answers — "is this
-	//~ channel already being written" — would come back yes and refuse the write that asked it.
-	bool BeginWriteInternal(FNDCWriteScope& Scope, UWorld* World, FNDCAccessContextInst& AccessContext, int32 Count, const UObject* DebugNameOwner) const;
+	bool WriteContextAndBindings(UWorld* World, FNDCAccessContextInst* ProvidedContext, const UObject* FunctionOwner, TConstArrayView<FConstStructView> EventData) const;
+	bool BeginWriteInternal(FNDCWriteScope& Scope, UWorld* World, FNDCAccessContextInst* ProvidedContext, int32 Count, const UObject* DebugNameOwner, FConstStructView FirstEvent) const;
 	void WriteBindingsInternal(FNDCWriteScope& Scope, int32 Index, const UObject* FunctionOwner, FConstStructView EventData) const;
-
-
-
 };
+
+#if WITH_EDITOR
+/** Shared source diagnostics for Details, Blueprint compilation and asset validation. */
+namespace NDCBinderDiagnostics
+{
+	NDCBINDER_API FText DescribeEventDataProblem(const FNDCBinder& Writer, FName FieldName, TFunctionRef<bool(const FProperty*)> Accepts, const FProperty* ContextField = nullptr);
+	NDCBINDER_API FText DescribeProblem(const FNDCBinder& Writer, const UClass* OwnerClass, FName FunctionName, TFunctionRef<bool(const UFunction*)> Accepts, const FProperty* ContextField = nullptr);
+}
+#endif

@@ -31,8 +31,6 @@ public class NDCBinderEditor : ModuleRules
 				"StructUtilsEditor",
 				// Reports unusable bindings as real validation errors (UEditorValidatorBase).
 				"DataValidation",
-				// UNDCBinderEditorSettings: which access context inputs the panel leaves out.
-				"DeveloperSettings",
 				// FPlatformApplicationMisc, for the clipboard behind a payload row's Copy and Paste.
 				"ApplicationCore",
 				"Niagara",

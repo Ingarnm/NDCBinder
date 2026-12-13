@@ -204,6 +204,11 @@ FVector UNDCBinderTestFunctionHost::PerfGetVector_Implementation(const FNDCBinde
 #include "NiagaraDataChannelVariable.h"
 #include "NiagaraDataChannel_Global.h"
 
+void UNDCBinderTestFunctionHost::PrepareFixture()
+{
+	Fixture.DataChannel = NDCBinderTestChannel::Make({ { TEXT("Position"), FNiagaraTypeDefinition::GetVec3Def() } });
+}
+
 UNiagaraDataChannelAsset* NDCBinderTestChannel::Make(TConstArrayView<TPair<FName, FNiagaraTypeDefinition>> Variables)
 {
 	UNiagaraDataChannelAsset* Asset = NewObject<UNiagaraDataChannelAsset>(GetTransientPackage());

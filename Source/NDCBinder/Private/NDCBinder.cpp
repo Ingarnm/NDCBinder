@@ -103,102 +103,9 @@ namespace NDCBinderPrivate
 			*VarName.ToString(), *GetNameSafe(Owner), Reason, *FuncName.ToString());
 	}
 
-	/**
-	 * The channels with a write in progress, and the scope that puts one there.
-	 *
-	 * Every reflected call a write makes runs author code, so a write can be re-entered — a bound
-	 * getter that triggers another cue, say. What that endangers is per channel and not global:
-	 * Niagara hands out one shared writer per channel handler (UNiagaraDataChannelHandler::
-	 * GetDataChannelWriter) and one shared scratch access context per channel, so a nested write to
-	 * the SAME channel would call BeginWrite on the very object the outer loop is still filling. A
-	 * nested write to a DIFFERENT channel touches none of that and is allowed — an impact cue whose
-	 * getter emits a decal write is an ordinary thing to author, and refusing it would be a silent
-	 * loss with nothing to see.
-	 *
-	 * A fixed stack rather than a TArray: nesting is one or two deep in practice, this is on the write
-	 * path, and running out is itself a reason to refuse — nesting this deep is a loop.
-	 * Game thread only, which every caller has already checked by the time it gets here.
-	 *
-	 * ENTRIES, NOT WRITES. A one-shot write holds TWO of these slots: WriteToChannel and
-	 * WriteWithContext each take a scope before resolving the access context — that resolve runs
-	 * author code against the channel's single scratch context, so it has to be covered — and the
-	 * BeginWriteInternal inside them takes another for the buffer slice, released by the write scope's
-	 * End. So eight slots is four nested one-shot writes, not eight; a caller driving BeginWrite and
-	 * End itself holds one. The refusal is unaffected either way — the channel is looked for anywhere
-	 * on the stack, and both checks run before their own push — this is only what the depth counts.
-	 */
+	// Game thread only. Manual scopes on distinct channels can close in any order.
 	static constexpr int32 MaxNestedWrites = 8;
-	static const UNiagaraDataChannel* WritingChannels[MaxNestedWrites] = {};
-	static int32 NumWritingChannels = 0;
-
-	/** True when this channel already has a write in flight, or the nesting is deep enough to be a bug. */
-	static bool CannotWriteChannelNow(const UNiagaraDataChannel* Channel)
-	{
-		if (NumWritingChannels >= MaxNestedWrites)
-		{
-			return true;
-		}
-		for (int32 Index = 0; Index < NumWritingChannels; ++Index)
-		{
-			if (WritingChannels[Index] == Channel)
-			{
-				return true;
-			}
-		}
-		return false;
-	}
-
-	/**
-	 * Marks a channel as being written. Returns whether it did, having pushed nothing when it did not.
-	 *
-	 * The answer is the caller's to act on, and every caller must: a push that did not happen and a pop
-	 * that does leaves the stack one entry short, and the entry it eats belongs to a write further out
-	 * — which then stops counting as in flight and loses the protection this whole stack exists for.
-	 * That is not hypothetical arithmetic. A one-shot write takes TWO slots, so the last one admitted
-	 * by the check at seven pushes one, fails the other, and pops twice on the way out.
-	 */
-	[[nodiscard]] static bool PushWritingChannel(const UNiagaraDataChannel* Channel)
-	{
-		if (!ensure(NumWritingChannels < MaxNestedWrites))
-		{
-			return false;
-		}
-		WritingChannels[NumWritingChannels++] = Channel;
-		return true;
-	}
-
-	static void PopWritingChannel()
-	{
-		if (ensure(NumWritingChannels > 0))
-		{
-			--NumWritingChannels;
-		}
-	}
-
-	/**
-	 * Holds a channel for the duration of a scope.
-	 *
-	 * WriteToChannel needs this before FNDCWriteScope exists: the shared thing it protects is
-	 * the channel's scratch access context, which is already in use while ResolveAccessContext runs
-	 * author code, well before there is a buffer to write into. The write scope then takes a place of
-	 * its own, so one write of that shape occupies two — which is why the stack has room to spare.
-	 */
-	class FChannelWriteScope
-	{
-	public:
-		//~ Pops only what it pushed. The push can fail, and a destructor that popped anyway would take
-		//~ the slot of a write further out; see PushWritingChannel.
-		explicit FChannelWriteScope(const UNiagaraDataChannel* Channel) : bHeld(PushWritingChannel(Channel)) {}
-		~FChannelWriteScope() { if (bHeld) { PopWritingChannel(); } }
-		FChannelWriteScope(const FChannelWriteScope&) = delete;
-		FChannelWriteScope& operator=(const FChannelWriteScope&) = delete;
-
-		/** False when the stack was full, in which case this scope holds nothing. */
-		bool IsHeld() const { return bHeld; }
-
-	private:
-		bool bHeld = false;
-	};
+	static TArray<const UNiagaraDataChannel*, TInlineAllocator<MaxNestedWrites>> ActiveChannels;
 
 	/**
 	 * The most specific thing that can be said about a name that did not resolve to a usable
@@ -248,226 +155,120 @@ namespace NDCBinderPrivate
 		return Declared == nullptr || Declared == EventDataType;
 	}
 
-	/**
-	 * One reflected call on the owning object: allocates and initializes the parameter block, fills
-	 * the event data param, calls the function, and destroys the block on scope exit (an event data
-	 * struct may own heap data — arrays, tag containers — so the parms must be destroyed, not just
-	 * freed).
-	 *
-	 * Constructing with a null function is a no-op, so a caller with an optional binding can declare
-	 * the call unconditionally and test GetReturnValue().
-	 */
+	// The caller owns all reflected parameters, including const references and the return
+	// value. Use property operations so nested containers and custom struct ops are honored.
 	class FBoundFunctionCall
 	{
 	public:
 		FBoundFunctionCall(const UObject* Owner, UFunction* InFunc, FConstStructView EventData)
+			: Func(InFunc)
 		{
-			if (!Owner || !InFunc)
-			{
-				return;
-			}
-			Func = InFunc;
-
-			// Parameter blocks are small and this object lives for exactly one call, so the common case
-			// comes off the stack; only an unusually large or over-aligned signature reaches the heap.
-			const int32 ParmsSize = FMath::Max<int32>(Func->ParmsSize, 1);
-			const int32 ParmsAlignment = FMath::Max<int32>(Func->GetMinAlignment(), 1);
-			if (ParmsSize <= InlineParmsCapacity && ParmsAlignment <= InlineParmsAlignment)
-			{
-				Parms = InlineParms;
-			}
-			else
-			{
-				Parms = static_cast<uint8*>(FMemory::Malloc(ParmsSize, ParmsAlignment));
-				bParmsOnHeap = true;
-			}
-			FMemory::Memzero(Parms, ParmsSize);
-
-			ForEachParm(Func, [this, &EventData](FProperty* Prop)
+			const int32 Size = Func->ParmsSize;
+			const int32 Alignment = Func->GetMinAlignment();
+			Parms = Size <= static_cast<int32>(sizeof(InlineParms)) && Alignment <= InlineAlignment
+				? InlineParms : static_cast<uint8*>(FMemory::Malloc(Size, Alignment));
+			FMemory::Memzero(Parms, Size);
+			ForEachParm(Func, [this, EventData](FProperty* Prop)
 			{
 				Prop->InitializeValue_InContainer(Parms);
-				if (Prop->HasAnyPropertyFlags(CPF_ReturnParm))
+				if (!Prop->HasAnyPropertyFlags(CPF_ReturnParm) && EventData.IsValid())
 				{
-					return;
-				}
-				FStructProperty* StructProp = CastField<FStructProperty>(Prop);
-				if (!StructProp)
-				{
-					return;
-				}
-
-				void* Dest = StructProp->ContainerPtrToValuePtr<void>(Parms);
-				// Aliasing is safe only because the parameter is const. A by-reference parameter that is
-				// NOT const — `UPARAM(ref) FMyEvent&`, which a const method or a Blueprint pure graph may
-				// still declare — could be written through, and the alias is a shallow copy: growing an
-				// array or a tag container inside it would reallocate a buffer this block does not own
-				// and leave the caller's struct pointing at freed memory. Such a parameter is deep-copied
-				// instead, which is what a by-value parameter already gets.
-				const bool bByReference =
-					FNDCBinder::GetEventDataPassing(Prop) == ENDCEventDataPassing::ByConstReference;
-
-				// Only the event data struct the caller actually supplied; a parameter of any other
-				// type keeps the default the initialization above gave it.
-				if (!EventData.IsValid() || StructProp->Struct != EventData.GetScriptStruct())
-				{
-					return;
-				}
-
-				if (bByReference)
-				{
-					// A reference parameter — `const FMyEvent&` — is read straight out of this block:
-					// ProcessEvent hands the callee an out-parm record pointing here, and on the way
-					// out it neither copies the value back nor destroys it (only locals are
-					// destroyed; by-value parms are copied back for the caller to destroy). So a
-					// bitwise alias of the caller's struct is enough, and it saves deep-copying
-					// whatever heap data that struct owns on every single bound call. The parameter
-					// is const, so nothing writes through the alias.
-					//
-					// Destroyed before it is overwritten, and Release will not do it later: an aliased
-					// slot holds the CALLER's memory by then and destroying it would take the caller's
-					// data with it. So whatever the construction above allocated has to go here, while
-					// the slot is still this block's own. Nothing allocates in practice — a
-					// FGameplayCueParameters starts out empty — but "the default happens to be cheap"
-					// is a property of someone else's struct, not of this code.
-					StructProp->DestroyValue_InContainer(Parms);
-					FMemory::Memcpy(Dest, EventData.GetMemory(), StructProp->GetElementSize());
-					AddAliasedParm(StructProp);
-				}
-				else
-				{
-					// Taken by value: the callee's frame gets ownership handed back to this block,
-					// so it has to be a real copy that we then destroy.
-					StructProp->CopyCompleteValue(Dest, EventData.GetMemory());
+					const FStructProperty* Input = CastFieldChecked<FStructProperty>(Prop);
+					if (Input->Struct == EventData.GetScriptStruct())
+					{
+						Input->CopyCompleteValue(Input->ContainerPtrToValuePtr<void>(Parms), EventData.GetMemory());
+					}
 				}
 			});
-
-			// Cues execute on CDOs; the engine does the same when it fires the cue's own BP events.
 			const_cast<UObject*>(Owner)->ProcessEvent(Func, Parms);
-			bCalled = true;
 		}
 
 		~FBoundFunctionCall()
 		{
-			Release();
+			ForEachParm(Func, [this](FProperty* Prop) { Prop->DestroyValue_InContainer(Parms); });
+			if (Parms != InlineParms)
+			{
+				FMemory::Free(Parms);
+			}
 		}
 
 		FBoundFunctionCall(const FBoundFunctionCall&) = delete;
 		FBoundFunctionCall& operator=(const FBoundFunctionCall&) = delete;
 
-		/** The called function's return property, or nullptr when the call did not happen. */
-		const FProperty* GetReturnProperty() const
-		{
-			return bCalled ? Func->GetReturnProperty() : nullptr;
-		}
-
-		/** Address of the returned value inside the parms block, or nullptr when the call did not happen. */
-		const void* GetReturnValue() const
-		{
-			const FProperty* ReturnProp = GetReturnProperty();
-			return ReturnProp ? ReturnProp->ContainerPtrToValuePtr<void>(Parms) : nullptr;
-		}
+		const FProperty* GetReturnProperty() const { return Func->GetReturnProperty(); }
+		const void* GetReturnValue() const { return GetReturnProperty()->ContainerPtrToValuePtr<void>(Parms); }
 
 	private:
-		/** Remembers a parameter that is a bitwise alias of memory this block does not own. */
-		void AddAliasedParm(const FProperty* Prop)
-		{
-			if (NumAliasedParms < UE_ARRAY_COUNT(AliasedParms))
-			{
-				AliasedParms[NumAliasedParms++] = Prop;
-			}
-		}
-
-		bool IsAliasedParm(const FProperty* Prop) const
-		{
-			for (int32 Index = 0; Index < NumAliasedParms; ++Index)
-			{
-				if (AliasedParms[Index] == Prop)
-				{
-					return true;
-				}
-			}
-			return false;
-		}
-
-		void Release()
-		{
-			if (Parms)
-			{
-				ForEachParm(Func, [this](FProperty* Prop)
-				{
-					// An aliased reference parameter points at memory this block never owned — for the
-					// access context, ownership has already been handed back to the caller.
-					if (IsAliasedParm(Prop))
-					{
-						return;
-					}
-					Prop->DestroyValue_InContainer(Parms);
-				});
-				if (bParmsOnHeap)
-				{
-					FMemory::Free(Parms);
-					bParmsOnHeap = false;
-				}
-				Parms = nullptr;
-			}
-			Func = nullptr;
-			bCalled = false;
-			NumAliasedParms = 0;
-		}
-
-		UFunction* Func = nullptr;
-		uint8* Parms = nullptr;
-		bool bCalled = false;
-		bool bParmsOnHeap = false;
-		/** Parameters that went in as a bitwise alias of caller memory: never destroyed here. */
-		const FProperty* AliasedParms[1] = { nullptr };
-		int32 NumAliasedParms = 0;
-
-		//~ Sized and aligned to hold a target pointer, a sizeable event data struct and a return value
-		//~ without touching the heap. The constants are compared against directly rather than derived
-		//~ with alignof: alignas on a member does not change the alignment of its array type.
-		static constexpr int32 InlineParmsCapacity = 512;
-		static constexpr int32 InlineParmsAlignment = 16;
-		alignas(InlineParmsAlignment) uint8 InlineParms[InlineParmsCapacity];
+		UFunction* Func;
+		uint8* Parms;
+		static constexpr int32 InlineAlignment = 16;
+		alignas(InlineAlignment) uint8 InlineParms[512];
 	};
 
-	/**
-	 * Finds and validates the binding's value function on Owner, warning once on failure and
-	 * remembering the answer for that class — the lookup and the signature check then happen once
-	 * per class rather than once per write.
-	 */
-	static UFunction* FindValueFunction(const FNDCBinder& Writer, const FNDCVariableBinding& Binding, const UObject* Owner)
+	// Keep the return storage alive until the destination has consumed the value. Direct
+	// field reads borrow event memory and never construct a reflected call.
+	struct FBindingValue
 	{
-		if (!Owner)
-		{
-			return nullptr;
-		}
+		const FProperty* Property = nullptr;
+		const void* Address = nullptr;
+		TOptional<FBoundFunctionCall> Call;
 
-		const UClass* OwnerClass = Owner->GetClass();
-		UFunction* Cached = nullptr;
-		if (Binding.ValueFunctionCache.TryGet(OwnerClass, Binding.BoundFunction, Writer.GetEventDataType(), Binding.Type, Binding.EnumDef, Cached))
+		bool ReadField(const FNDCBinder& Writer, const FNDCFieldCache& Cache, FName Path, FName Target,
+			const UObject* Owner, FConstStructView Event, ENDCVariableType Type = ENDCVariableType::Unsupported, const UEnum* Enum = nullptr)
 		{
-			return Cached;
-		}
-
-		UFunction* Func = nullptr;
-		if (Binding.BoundFunction.IsNone())
-		{
-			WarnOnce(Owner, Binding.BoundFunction, Binding.VarName, TEXT("no function bound"));
-		}
-		else
-		{
-			Func = OwnerClass->FindFunctionByName(Binding.BoundFunction);
-			if (!Writer.IsValidValueFunction(Func, Binding.Type, Binding.EnumDef))
+			const UScriptStruct* Root = Writer.GetEventDataType();
+			int32 Offset = 0;
+			if (!Cache.TryGet(Root, Path, Property, Type, Enum, &Offset))
 			{
-				WarnOnce(Owner, Binding.BoundFunction, Binding.VarName, DescribeBindingFailure(Func));
-				Func = nullptr;
+				if (!FNDCBinder::ResolveFieldPath(Root, Path, Property, Offset)
+					|| (Type != ENDCVariableType::Unsupported && !FNDCBinder::IsPropertyCompatibleWithVariableType(Property, Type, Enum)))
+				{
+					WarnOnce(Owner, Path, Target, Property
+						? TEXT("the event data field's type does not match the channel variable — the row is skipped")
+						: TEXT("the event data has no such field — the row is skipped"));
+					Property = nullptr;
+				}
+				Cache.Store(Root, Path, Property, Type, Enum, Offset);
 			}
+			if (!Property || !Event.IsValid() || Event.GetScriptStruct() != Root)
+			{
+				return false;
+			}
+			Address = static_cast<const uint8*>(Event.GetMemory()) + Offset;
+			return true;
 		}
 
-		Binding.ValueFunctionCache.Store(OwnerClass, Binding.BoundFunction, Writer.GetEventDataType(), Binding.Type, Binding.EnumDef, Func);
-		return Func;
-	}
+		bool ReadGetter(const FNDCBinder& Writer, const FNDCBoundFunctionCache& Cache, FName Name, FName Target,
+			const UObject* Owner, FConstStructView Event, const FProperty* Field, ENDCVariableType Type = ENDCVariableType::Unsupported,
+			const UEnum* Enum = nullptr)
+		{
+			if (!Owner)
+			{
+				return false;
+			}
+			const UClass* Class = Owner->GetClass();
+			const UScriptStruct* Root = Writer.GetEventDataType();
+			UFunction* Func = nullptr;
+			if (!Cache.TryGet(Class, Name, Root, Type, Enum, Func, Field ? Field->GetOwnerStruct() : nullptr, Field ? Target : NAME_None))
+			{
+				Func = Name.IsNone() ? nullptr : Class->FindFunctionByName(Name);
+				if (!(Field ? Writer.IsValidContextFieldFunction(Func, Field) : Writer.IsValidValueFunction(Func, Type, Enum)))
+				{
+					WarnOnce(Owner, Name, Target, Name.IsNone() ? TEXT("no function bound") : DescribeBindingFailure(Func));
+					Func = nullptr;
+				}
+				Cache.Store(Class, Name, Root, Type, Enum, Func, Field ? Field->GetOwnerStruct() : nullptr, Field ? Target : NAME_None);
+			}
+			if (!Func)
+			{
+				return false;
+			}
+			Call.Emplace(Owner, Func, Event);
+			Property = Call->GetReturnProperty();
+			Address = Call->GetReturnValue();
+			return Address != nullptr;
+		}
+	};
 
 	//~ Return-value readers. IsValidValueFunction checked the return type before the call, so a
 	//~ mismatch here is unreachable; leaving Out untouched keeps the binding's constant as the value
@@ -556,28 +357,18 @@ namespace NDCBinderPrivate
 		return nullptr;
 	}
 
-	/**
-	 * The one place that decides whether a bound function's return value may drive a context field,
-	 * and — when both addresses are given — puts it there.
-	 *
-	 * Check and apply are deliberately the same walk. The check runs once per class and is cached; the
-	 * apply runs per write and asks the question again rather than trusting that cache, so a hole in
-	 * the caching (a retyped field the key failed to notice) costs a skipped row instead of a wrongly
-	 * typed store into the context's memory. Two functions would drift; this one cannot.
-	 *
-	 * Conversions are the ones that cannot hide a mistake: a child struct sliced to its parent, and a
-	 * soft object reference resolved. Nothing narrows — an int does not become a float, and an enum is
-	 * driven only by its own enum — because a silent coercion is exactly the sort of wrong a binding
-	 * panel is supposed to make impossible.
-	 */
-	static bool AssignReturnToField(const FProperty* ReturnProp, const void* ReturnAddr, const FProperty* Field, void* Dest)
+	enum class EFieldResult { Incompatible, Compatible, Null, Unresolved };
+
+	// A check passes no addresses. A write performs the same compatibility checks before
+	// reading the source, so only a valid object binding can decline a required field.
+	static EFieldResult AssignReturnToField(const FProperty* ReturnProp, const void* ReturnAddr, const FProperty* Field, void* Dest)
 	{
 		// Both ends, and here rather than in a check beside it: this function is the store as well as
 		// the question, so a member it would read or write element zero of is refused where the write
 		// itself would have done it, and the refusal is the one the row already reports.
 		if (!IsBindableMember(ReturnProp) || !IsBindableMember(Field))
 		{
-			return false;
+			return EFieldResult::Incompatible;
 		}
 		const bool bApply = (ReturnAddr != nullptr && Dest != nullptr);
 
@@ -587,24 +378,40 @@ namespace NDCBinderPrivate
 			if (!ReturnObj || !ReturnObj->PropertyClass || !FieldObj->PropertyClass
 				|| !ReturnObj->PropertyClass->IsChildOf(FieldObj->PropertyClass))
 			{
-				return false;
+				return EFieldResult::Incompatible;
 			}
 			if (bApply)
 			{
-				// A soft reference is resolved here, the same convenience the handler-system binding
-				// has: a getter that reads its answer out of a data table naturally holds one.
 				UObject* Value = nullptr;
 				if (const FSoftObjectProperty* SoftProp = CastField<FSoftObjectProperty>(ReturnProp))
 				{
-					Value = SoftProp->GetPropertyValue(ReturnAddr).LoadSynchronous();
+					const FSoftObjectPtr Reference = SoftProp->GetPropertyValue(ReturnAddr);
+					if (Reference.IsNull())
+					{
+						return EFieldResult::Null;
+					}
+					if (const FSoftObjectProperty* SoftTarget = CastField<FSoftObjectProperty>(Field))
+					{
+						SoftTarget->SetPropertyValue(Dest, Reference);
+						return EFieldResult::Compatible;
+					}
+					Value = Reference.Get();
+					if (!Value)
+					{
+						return EFieldResult::Unresolved;
+					}
 				}
 				else
 				{
 					Value = ReturnObj->GetObjectPropertyValue(ReturnAddr);
 				}
+				if (!Value)
+				{
+					return EFieldResult::Null;
+				}
 				FieldObj->SetObjectPropertyValue(Dest, Value);
 			}
-			return true;
+			return EFieldResult::Compatible;
 		}
 
 		if (const FStructProperty* FieldStruct = CastField<FStructProperty>(Field))
@@ -613,7 +420,7 @@ namespace NDCBinderPrivate
 			if (!ReturnStruct || !ReturnStruct->Struct || !FieldStruct->Struct
 				|| !ReturnStruct->Struct->IsChildOf(FieldStruct->Struct))
 			{
-				return false;
+				return EFieldResult::Incompatible;
 			}
 			if (bApply)
 			{
@@ -621,7 +428,7 @@ namespace NDCBinderPrivate
 				// its parent's layout, so this is the slice FNiagaraPosition -> FVector needs.
 				FieldStruct->Struct->CopyScriptStruct(Dest, ReturnAddr);
 			}
-			return true;
+			return EFieldResult::Compatible;
 		}
 
 		if (const FBoolProperty* FieldBool = CastField<FBoolProperty>(Field))
@@ -629,7 +436,7 @@ namespace NDCBinderPrivate
 			const FBoolProperty* ReturnBool = CastField<FBoolProperty>(ReturnProp);
 			if (!ReturnBool)
 			{
-				return false;
+				return EFieldResult::Incompatible;
 			}
 			if (bApply)
 			{
@@ -637,7 +444,7 @@ namespace NDCBinderPrivate
 				// (uint32 bSomething : 1) and only the property knows which bit of the byte it owns.
 				FieldBool->SetPropertyValue(Dest, ReturnBool->GetPropertyValue(ReturnAddr));
 			}
-			return true;
+			return EFieldResult::Compatible;
 		}
 
 		// Enums before the general numeric case: an enum field is driven by its own enum, never by
@@ -646,7 +453,7 @@ namespace NDCBinderPrivate
 		{
 			if (GetPropertyEnum(ReturnProp) != FieldEnum)
 			{
-				return false;
+				return EFieldResult::Incompatible;
 			}
 			// Both sides may be either storage form, so go through the numeric property underneath.
 			const FNumericProperty* FieldNum = CastField<FEnumProperty>(Field)
@@ -657,13 +464,13 @@ namespace NDCBinderPrivate
 				: CastField<FNumericProperty>(ReturnProp);
 			if (!FieldNum || !ReturnNum)
 			{
-				return false;
+				return EFieldResult::Incompatible;
 			}
 			if (bApply)
 			{
 				FieldNum->SetIntPropertyValue(Dest, ReturnNum->GetSignedIntPropertyValue(ReturnAddr));
 			}
-			return true;
+			return EFieldResult::Compatible;
 		}
 
 		if (const FNumericProperty* FieldNum = CastField<FNumericProperty>(Field))
@@ -671,7 +478,7 @@ namespace NDCBinderPrivate
 			const FNumericProperty* ReturnNum = CastField<FNumericProperty>(ReturnProp);
 			if (!ReturnNum || ReturnNum->IsFloatingPoint() != FieldNum->IsFloatingPoint())
 			{
-				return false;
+				return EFieldResult::Incompatible;
 			}
 			if (bApply)
 			{
@@ -686,7 +493,7 @@ namespace NDCBinderPrivate
 					FieldNum->SetIntPropertyValue(Dest, ReturnNum->GetSignedIntPropertyValue(ReturnAddr));
 				}
 			}
-			return true;
+			return EFieldResult::Compatible;
 		}
 
 		// Everything else — names, strings, text, containers — on identical types only. SameType is
@@ -697,48 +504,29 @@ namespace NDCBinderPrivate
 			{
 				Field->CopyCompleteValue(Dest, ReturnAddr);
 			}
-			return true;
+			return EFieldResult::Compatible;
 		}
-		return false;
-	}
-
-	/**
-	 * Whether a bound function answered "no opinion" — a null object reference, the only value that
-	 * can mean that. A soft reference is judged unresolved rather than loaded: asking whether an
-	 * author pointed at something is not a reason to pull an asset off disk.
-	 *
-	 * Everything else always has an opinion: a zero vector is a location and false is a flag.
-	 */
-	static bool IsNullObjectReturn(const FProperty* ReturnProp, const void* ReturnAddr)
-	{
-		if (const FSoftObjectProperty* SoftProp = CastField<FSoftObjectProperty>(ReturnProp))
-		{
-			return SoftProp->GetPropertyValue(ReturnAddr).IsNull();
-		}
-		const FObjectPropertyBase* ObjProp = CastField<FObjectPropertyBase>(ReturnProp);
-		return ObjProp && ObjProp->GetObjectPropertyValue(ReturnAddr) == nullptr;
+		return EFieldResult::Incompatible;
 	}
 }
 
-FNDCContextBinding FNDCContextBinding::Make(FName InFieldName, FName InFunction, bool bInRequired, FName InEnableFlagField)
+FNDCContextBinding FNDCContextBinding::Make(FName InFieldName, FName InFunction, bool bInRequired)
 {
 	FNDCContextBinding Binding;
 	Binding.FieldName = InFieldName;
 	Binding.Source = ENDCValueSource::Function;
 	Binding.BoundFunction = InFunction;
 	Binding.bRequired = bInRequired;
-	Binding.EnableFlagField = InEnableFlagField;
 	return Binding;
 }
 
-FNDCContextBinding FNDCContextBinding::MakeFromEventData(FName InFieldName, FName InEventDataField, bool bInRequired, FName InEnableFlagField)
+FNDCContextBinding FNDCContextBinding::MakeFromEventData(FName InFieldName, FName InEventDataField, bool bInRequired)
 {
 	FNDCContextBinding Binding;
 	Binding.FieldName = InFieldName;
 	Binding.Source = ENDCValueSource::EventData;
 	Binding.BoundEventDataField = InEventDataField;
 	Binding.bRequired = bInRequired;
-	Binding.EnableFlagField = InEnableFlagField;
 	return Binding;
 }
 
@@ -858,6 +646,37 @@ ENDCVariableType FNDCVariableBinding::VariableTypeFromNiagaraType(const FNiagara
 		if (Struct == FNiagaraID::StaticStruct())          { return ENDCVariableType::ID; }
 	}
 	return ENDCVariableType::Unsupported;
+}
+
+FNDCVariableTarget FNDCVariableTarget::FromVariable(FName InName, const FNiagaraTypeDefinition& Definition)
+{
+	const ENDCVariableType Kind = FNDCVariableBinding::VariableTypeFromNiagaraType(Definition);
+	return { InName, Kind, Kind == ENDCVariableType::Enum ? Definition.GetEnum() : nullptr };
+}
+
+bool FNDCVariableTarget::Matches(const FNDCVariableBinding& Row) const
+{
+	return Name == Row.VarName && Type == Row.Type && Enum == Row.EnumDef;
+}
+
+bool FNDCVariableTarget::Find(const UNiagaraDataChannel* Channel, const FNDCVariableBinding& Row, FNDCVariableTarget& OutTarget)
+{
+	OutTarget = {};
+	if (Channel)
+	{
+		for (const FNiagaraDataChannelVariable& Var : Channel->GetVariables())
+		{
+			if (Var.IsValid() && Var.GetName() == Row.VarName)
+			{
+				OutTarget = FromVariable(Var.GetName(), Var.GetType());
+				if (OutTarget.Matches(Row))
+				{
+					return true;
+				}
+			}
+		}
+	}
+	return false;
 }
 
 ENDCBindingRejection FNDCBinder::GetBindingRejection(const UFunction* Func)
@@ -1110,10 +929,7 @@ ENDCEventDataPassing FNDCBinder::GetEventDataPassing(const FProperty* Parm)
 	{
 		return ENDCEventDataPassing::ByValue;
 	}
-	// UHT and the Blueprint compiler both set the two reference flags together — CPF_OutParm rides
-	// along on every by-reference parameter — so either one means the value is not owned by the
-	// parameter block. Constness is then the whole question: it is what makes an alias of the
-	// caller's value safe to hand over.
+	// Both flags describe reference parameters in compiled Blueprint and native signatures.
 	if (!Parm->HasAnyPropertyFlags(CPF_OutParm | CPF_ReferenceParm))
 	{
 		return ENDCEventDataPassing::ByValue;
@@ -1142,11 +958,7 @@ bool FNDCBinder::GetBoundFunctionEventDataStruct(const UFunction* Func, UScriptS
 		if (ParamIndex++ == 0)
 		{
 			const FStructProperty* StructProp = CastField<FStructProperty>(Prop);
-			// Taken by value, or by const reference. A mutable reference is refused: a binding is a
-			// read, and one that wrote back into the caller's event data would be reaching past the
-			// value it was asked for into the thing that produced it. The call path also copies such
-			// a parameter defensively, so this is the message rather than the protection — but the
-			// message is the half an author can act on.
+			// Getters are read-only. A mutable reference would promise write-back.
 			const bool bMutableReference =
 				GetEventDataPassing(Prop) == ENDCEventDataPassing::ByMutableReference;
 			bShaped = StructProp != nullptr && !bMutableReference;
@@ -1257,38 +1069,14 @@ FName FNDCBinder::ResolveContextFieldEnableFlag(const UScriptStruct* ContextType
 		return NAME_None;
 	}
 
-	// Only a flag that is itself an input: a condition on some hidden internal is not something a row
-	// should be quietly flipping. That test reads metadata, which is why this whole function is
-	// editor-only rather than guarded case by case: a build without metadata cannot ask the question,
-	// and the version of it that answered anyway would have been a second, laxer rule that nothing
-	// called and nothing marked unreachable. The answer is stored on the row at edit time, so a
-	// cooked build has no reason to ask.
-	auto AcceptFlag = [ContextType](FName Candidate) -> FName
+	const FString Condition = Field->GetMetaData(TEXT("EditCondition")).TrimStartAndEnd();
+	if (Condition.IsEmpty() || !Field->HasAnyPropertyFlags(CPF_Edit) || Field->HasAnyPropertyFlags(CPF_Transient))
 	{
-		const FBoolProperty* Flag = CastField<FBoolProperty>(ContextType->FindPropertyByName(Candidate));
-		return (Flag && Flag->HasMetaData(TEXT("NDCAccessContextInput"))) ? Candidate : NAME_None;
-	};
-
-	// Stated outright, which is the case worth trusting: SystemToSpawn, CellSizeOverride,
-	// SystemBoundsPadding. Only a bare property name resolves here — a compound expression
-	// ("bA && bB", "Mode == EFoo::Bar") names no single flag to switch, so it finds no property and
-	// falls through to the convention below rather than resolving to half of itself.
-	if (Field->HasMetaData(TEXT("EditCondition")))
-	{
-		if (const FName Stated = AcceptFlag(FName(*Field->GetMetaData(TEXT("EditCondition")))); !Stated.IsNone())
-		{
-			return Stated;
-		}
+		return NAME_None;
 	}
-
-	// Not stated, but real: Location does nothing unless bOverrideLocation is set —
-	// FNDCAccessContext::GetLocation returns the owning component's location otherwise — and Niagara
-	// links the two by name rather than by metadata. Binding a location and silently getting the
-	// component's is exactly the failure this whole panel exists to prevent, so the convention is
-	// followed where the metadata is missing — and where it is present but unusable, which is what a
-	// compound condition is. AcceptFlag is what keeps that safe: the convention can only ever produce
-	// a bool this context declares as an input, never some neighbouring field it does not gate.
-	return AcceptFlag(FName(*(TEXT("bOverride") + Field->GetName())));
+	const FBoolProperty* Flag = FindFProperty<FBoolProperty>(ContextType, FName(*Condition, FNAME_Find));
+	return Flag && Flag != Field && !Flag->HasAnyPropertyFlags(CPF_Transient)
+		&& Flag->HasMetaData(TEXT("NDCAccessContextInput")) ? Flag->GetFName() : NAME_None;
 }
 #endif // WITH_EDITOR
 
@@ -1314,7 +1102,7 @@ bool FNDCBinder::CanContextFieldBeRequired(const FProperty* Field)
 bool FNDCBinder::CanAssignPropertyToField(const FProperty* Source, const FProperty* Field)
 {
 	// Check only — no addresses, so nothing is written.
-	return NDCBinderPrivate::AssignReturnToField(Source, nullptr, Field, nullptr);
+	return NDCBinderPrivate::AssignReturnToField(Source, nullptr, Field, nullptr) == NDCBinderPrivate::EFieldResult::Compatible;
 }
 
 void FNDCBinder::GetFieldAllowedClasses(const FProperty* Field, TArray<const UClass*>& OutClasses)
@@ -1421,137 +1209,46 @@ bool FNDCBinder::ApplyContextBinding(const FNDCContextBinding& Binding, FNDCAcce
 		return true;
 	}
 
-	// Where the value comes from. Both paths end at the same pair — a property and an address — so
-	// everything below is written once and does not care which of the two produced it.
-	const FProperty* SourceProp = nullptr;
-	const void* SourceAddr = nullptr;
-
-	UFunction* Func = nullptr;
-	if (bFromEventData)
+	if (Binding.Source == ENDCValueSource::Constant)
 	{
-		// The field is looked up by name — the row stores a bare name, and both the name and the struct
-		// it refers to can change underneath the answer, so the cache is keyed on both — but the TYPE
-		// is not checked here. The store below answers the same question as a side effect of doing the
-		// work, and asking it twice walked the whole property-kind chain twice for every row of every
-		// write.
-		const FProperty* EventField = nullptr;
-		int32 EventFieldOffset = 0;
-		if (!Binding.EventFieldCache.TryGet(EventDataType, Binding.BoundEventDataField, EventField, ENDCVariableType::Unsupported, nullptr, &EventFieldOffset))
+		const FBoolProperty* Bool = CastField<FBoolProperty>(Field);
+		if (Bool && Field->HasAnyPropertyFlags(CPF_Transient))
 		{
-			if (!ResolveFieldPath(EventDataType, Binding.BoundEventDataField, EventField, EventFieldOffset))
-			{
-				EventField = nullptr;
-				EventFieldOffset = 0;
-			}
-			Binding.EventFieldCache.Store(EventDataType, Binding.BoundEventDataField, EventField, ENDCVariableType::Unsupported, nullptr, EventFieldOffset);
+			Bool->SetPropertyValue_InContainer(ContextMemory, Binding.bBoolValue);
 		}
-		if (!EventField)
+		else
 		{
-			WarnOnce(FunctionOwner, BoundName, Binding.FieldName,
-				TEXT("the event data has no such field — the row is skipped"));
-			return true;
+			WarnOnce(FunctionOwner, NAME_None, Binding.FieldName, TEXT("a context constant requires a transient boolean input"));
 		}
-		if (!EventData.IsValid() || EventData.GetScriptStruct() != EventDataType)
-		{
-			// Nothing to read from; the authored value stands. WriteToChannel has already said why.
-			return true;
-		}
-		SourceProp = EventField;
-		SourceAddr = static_cast<const uint8*>(EventData.GetMemory()) + EventFieldOffset;
-	}
-	else
-	{
-		if (!FunctionOwner)
-		{
-			return true;
-		}
-		const UClass* OwnerClass = FunctionOwner->GetClass();
-		if (!Binding.FunctionCache.TryGet(OwnerClass, Binding.BoundFunction, EventDataType,
-				ENDCVariableType::Unsupported, nullptr, Func, ContextType))
-		{
-			Func = Binding.BoundFunction.IsNone() ? nullptr : OwnerClass->FindFunctionByName(Binding.BoundFunction);
-			if (!IsValidContextFieldFunction(Func, Field))
-			{
-				WarnOnce(FunctionOwner, Binding.BoundFunction, Binding.FieldName, DescribeBindingFailure(Func));
-				Func = nullptr;
-			}
-			Binding.FunctionCache.Store(OwnerClass, Binding.BoundFunction, EventDataType,
-				ENDCVariableType::Unsupported, nullptr, Func, ContextType);
-		}
-		if (!Func)
-		{
-			return true;
-		}
-	}
-
-	// Held across the whole body: a returned value lives inside this block, and the block dies with
-	// the scope. Constructing it with a null function is a no-op, which is what the event data path
-	// leaves it as.
-	const FBoundFunctionCall Call(FunctionOwner, Func, EventData);
-	if (!bFromEventData)
-	{
-		SourceProp = Call.GetReturnProperty();
-		SourceAddr = Call.GetReturnValue();
-	}
-	if (!SourceAddr)
-	{
 		return true;
 	}
 
-	// A null object answer is "no opinion", and what that means is the row's to say. Tested on the
-	// source value, before anything is stored, so declining costs no write at all and so a no-opinion
-	// answer leaves both the field and its enable flag exactly as authored.
-	if (IsNullObjectReturn(SourceProp, SourceAddr))
+	FBindingValue Value;
+	const bool bRead = bFromEventData
+		? Value.ReadField(*this, Binding.EventFieldCache, BoundName, Binding.FieldName, FunctionOwner, EventData)
+		: Value.ReadGetter(*this, Binding.FunctionCache, BoundName, Binding.FieldName, FunctionOwner, EventData, Field);
+	if (!bRead)
 	{
-		// The write declines itself: no weapon to attach to, no target to bucket at. This is the whole
-		// reason a row can be marked required, and it is what the removed whole-context binding was
-		// doing when it handed back an invalid context.
-		return !Binding.bRequired;
+		return true;
 	}
 
 	void* FieldAddr = Field->ContainerPtrToValuePtr<void>(ContextMemory);
-	if (!AssignReturnToField(SourceProp, SourceAddr, Field, FieldAddr))
+	switch (AssignReturnToField(Value.Property, Value.Address, Field, FieldAddr))
 	{
-		// This is where a type mismatch surfaces, for both kinds of row: the store refuses and says
-		// so, rather than a separate check asking the same question first. A function row will
-		// normally have been caught by IsValidContextFieldFunction long before reaching here; an
-		// event data row is checked only here, which is the whole saving.
+	case EFieldResult::Incompatible:
 		WarnOnce(FunctionOwner, BoundName, Binding.FieldName,
 			TEXT("the bound value's type does not fit this context field — the row is skipped"));
 		return true;
+	case EFieldResult::Unresolved:
+		WarnOnce(FunctionOwner, BoundName, Binding.FieldName,
+			TEXT("the referenced object is not resident — preload it before writing"));
+		return true;
+	case EFieldResult::Null:
+		return !Binding.bRequired;
+	case EFieldResult::Compatible:
+		break;
 	}
 
-	// A field gated behind a flag does nothing until that flag is set, and whose decision that is
-	// depends on whether it is a decision anyone could have made.
-	//
-	// An authorable gate is the author's: it is a checkbox on the field's own row in the panel, and a
-	// write that set it behind their back would make that checkbox a lie. Binding a field whose gate
-	// is clear therefore writes the field and changes nothing — which the panel marks, so it is not
-	// silent.
-	//
-	// A Transient gate is nobody's: it does not serialize, so there is no checkbox and no way to
-	// author it. FNDCAccessContext::Location works this way — GetLocation() returns the owning
-	// component's location unless bOverrideLocation is set, and bOverrideLocation cannot be saved.
-	// The write is the only thing that can set it, so it does, per write.
-	//
-	// Resolved once per context type, down to the single question the write has to ask: is there a
-	// flag here that this write is the one to set. "No flag", "not a bool" and "the author's to set"
-	// are all remembered as null, so the write path is one pointer test rather than a name walk, a
-	// cast and a flag test.
-	const FProperty* TransientFlag = nullptr;
-	if (!Binding.TransientFlagCache.TryGet(ContextType, Binding.EnableFlagField, TransientFlag))
-	{
-		const FBoolProperty* Flag = Binding.EnableFlagField.IsNone()
-			? nullptr
-			: CastField<FBoolProperty>(ContextType->FindPropertyByName(Binding.EnableFlagField));
-		TransientFlag = (Flag && Flag->HasAnyPropertyFlags(CPF_Transient)) ? Flag : nullptr;
-		Binding.TransientFlagCache.Store(ContextType, Binding.EnableFlagField, TransientFlag);
-	}
-	if (TransientFlag)
-	{
-		const FBoolProperty* Flag = CastFieldChecked<const FBoolProperty>(TransientFlag);
-		Flag->SetPropertyValue(Flag->ContainerPtrToValuePtr<void>(ContextMemory), true);
-	}
 	return true;
 }
 
@@ -1607,83 +1304,7 @@ bool FNDCBinder::WriteToChannel(UWorld* World, const UObject* FunctionOwner, FCo
 
 bool FNDCBinder::WriteToChannel(UWorld* World, const UObject* FunctionOwner, TConstArrayView<FConstStructView> EventData) const
 {
-	using namespace NDCBinderPrivate;
-
-	UNiagaraDataChannel* Channel = GetChannel();
-	if (!World)
-	{
-		return false;
-	}
-	// Nothing to write is not a failure worth a line in the log: a caller handing this an empty array
-	// is a shot that hit nothing, not a writer that is set up wrong.
-	if (EventData.IsEmpty())
-	{
-		return false;
-	}
-	// Not an assert: ProcessEvent and Niagara both check this, but only outside Shipping, and a write
-	// arriving from a worker thread would corrupt shared state there with nothing to show for it.
-	if (!IsInGameThread())
-	{
-		WarnOnce(FunctionOwner, NAME_None, TEXT("Thread"), TEXT("WriteToChannel must be called on the game thread"));
-		return false;
-	}
-	// ProcessEvent silently returns on a garbage owner (IsValidChecked, in every configuration), which
-	// would leave every bound row holding its default-constructed return value and nothing in the log
-	// to say why the effect came out wrong. A torn-down owner has no payload worth writing, so the
-	// write is skipped and said out loud instead.
-	if (FunctionOwner && !IsValid(FunctionOwner))
-	{
-		WarnOnce(FunctionOwner, NAME_None, TEXT("Owner"), TEXT("the function owner is pending kill or garbage — the write is skipped"));
-		return false;
-	}
-	if (!Channel)
-	{
-		// Silence here is the classic "why is nothing happening" — an embedded writer with no channel
-		// assigned is always a setup mistake, never an intentional no-op.
-		WarnOnce(FunctionOwner, NAME_None, TEXT("DataChannel"), TEXT("no Data Channel assigned — nothing is written"));
-		return false;
-	}
-	//~ The first element speaks for the batch: a batch is one payload shape by construction, and every
-	//~ row re-checks the type of the element it is actually reading anyway.
-	if (EventData[0].IsValid() && EventData[0].GetScriptStruct() != EventDataType)
-	{
-		WarnOnce(FunctionOwner, NAME_None, TEXT("EventDataType"), TEXT("the event data passed to WriteToChannel is not the owner's declared EventDataType — bound functions will get a default-constructed one"));
-	}
-
-	// Armed here rather than around the write itself, because the shared state this protects is in
-	// use from the line below onwards: ResolveAccessContext runs author
-	// code, and the context they run against is the channel's single scratch instance. A nested write
-	// would call GetTransientAccessContext, which Init()s that instance — clearing it out from under
-	// the call that is still filling it.
-	if (CannotWriteChannelNow(Channel))
-	{
-		WarnOnce(FunctionOwner, NAME_None, TEXT("Reentrancy"),
-			TEXT("a bound function started another write to the channel this one is still filling — the nested write is skipped"));
-		return false;
-	}
-	const FChannelWriteScope WriteScope(Channel);
-
-	// The channel's own scratch context, so no path here allocates one: FInstancedStruct::InitializeAs
-	// reuses its allocation when the type already matches, and every context row writes its field in
-	// place. Borrowing it is only safe because the context is used and finished with inside this
-	// call — the channel hands the same one to the next caller.
-	//
-	// Not const: the channel writes its results back through the context. This entry point does not
-	// surface them — a caller who wants them drives ResolveAccessContext + WriteWithContext itself,
-	// passing a context of their own.
-	// Resolved from the FIRST element, and it is the same context for all of them — not a shortcut but
-	// the shape of the thing: Niagara takes one access context per write, so a batch is by definition a
-	// set of elements that share where the write goes and what it attaches to. Elements that do not
-	// share that are separate writes. The context rows therefore run ONCE for the whole batch, which is
-	// a saving the per-element rows do not get.
-	FNDCAccessContextInst& AccessContext = Channel->GetTransientAccessContext();
-	if (!ResolveAccessContext(AccessContext, FunctionOwner, EventData[0]))
-	{
-		return false;
-	}
-
-	// The unguarded form: this call already holds the guard.
-	return WriteContextAndBindings(World, AccessContext, FunctionOwner, EventData);
+	return WriteContextAndBindings(World, nullptr, FunctionOwner, EventData);
 }
 
 FNDCWriteScope::~FNDCWriteScope()
@@ -1693,60 +1314,53 @@ FNDCWriteScope::~FNDCWriteScope()
 
 void FNDCWriteScope::End()
 {
-	if (bGuardHeld)
+	if (GuardedChannel)
 	{
-		// Order matters only in that both must happen: the buffer is released back to Niagara, and the
-		// channel stops counting as being written so the next write on it is not refused as nested.
 		EndWrite();
-		NDCBinderPrivate::PopWritingChannel();
-		bGuardHeld = false;
+		NDCBinderPrivate::ActiveChannels.RemoveSingleSwap(GuardedChannel, EAllowShrinking::No);
+		GuardedChannel = nullptr;
+		Binder = nullptr;
 	}
 }
 
 bool FNDCBinder::BeginWrite(FNDCWriteScope& Scope, UWorld* World, FNDCAccessContextInst& AccessContext, int32 Count, const UObject* DebugNameOwner) const
 {
-	using namespace NDCBinderPrivate;
+	return BeginWriteInternal(Scope, World, &AccessContext, Count, DebugNameOwner, {});
+}
 
-	// The same three questions WriteToChannel asks, because this is the other way in and the code it
-	// leads to is the same. Unlike the old two-step form, this one can hold the guard: the scope the
-	// caller declares owns it, and their write loop runs inside its lifetime.
-	if (!IsInGameThread())
+bool FNDCBinder::BeginWriteInternal(FNDCWriteScope& Scope, UWorld* World, FNDCAccessContextInst* ProvidedContext, int32 Count, const UObject* DebugNameOwner, FConstStructView FirstEvent) const
+{
+	using namespace NDCBinderPrivate;
+	if (!IsInGameThread() || !World || Count <= 0 || Scope.GuardedChannel)
 	{
-		WarnOnce(DebugNameOwner, NAME_None, TEXT("Thread"), TEXT("BeginWrite must be called on the game thread"));
 		return false;
 	}
 	if (DebugNameOwner && !IsValid(DebugNameOwner))
 	{
-		WarnOnce(DebugNameOwner, NAME_None, TEXT("Owner"), TEXT("the function owner is pending kill or garbage — the write is skipped"));
+		WarnOnce(DebugNameOwner, NAME_None, TEXT("Owner"), TEXT("the function owner is invalid"));
 		return false;
 	}
-	if (CannotWriteChannelNow(GetChannel()))
-	{
-		WarnOnce(DebugNameOwner, NAME_None, TEXT("Reentrancy"),
-			TEXT("a write to this channel is already in progress — the nested write is skipped"));
-		return false;
-	}
-	return BeginWriteInternal(Scope, World, AccessContext, Count, DebugNameOwner);
-}
-
-bool FNDCBinder::BeginWriteInternal(FNDCWriteScope& Scope, UWorld* World, FNDCAccessContextInst& AccessContext, int32 Count, const UObject* DebugNameOwner) const
-{
-	using namespace NDCBinderPrivate;
-
 	UNiagaraDataChannel* Channel = GetChannel();
 	if (!Channel)
 	{
-		// Word for word what WriteToChannel says, because BeginWrite and WriteWithContext reach here
-		// too and an unassigned channel is a setup mistake from any of them. Saying it on one entry
-		// point and not the others is how the same mistake became findable by one caller and silent
-		// for the next.
 		WarnOnce(DebugNameOwner, NAME_None, TEXT("DataChannel"), TEXT("no Data Channel assigned — nothing is written"));
 		return false;
 	}
-
-	// An invalid context is the deliberate "skip the write" signal from ResolveAccessContext.
-	if (!World || !AccessContext.IsValid() || Count <= 0)
+	if (ActiveChannels.Num() >= MaxNestedWrites || ActiveChannels.Contains(Channel))
 	{
+		WarnOnce(DebugNameOwner, NAME_None, TEXT("Reentrancy"), TEXT("channel busy or nesting limit reached — the nested write is skipped"));
+		return false;
+	}
+
+	// Guard the shared scratch context before a getter can re-enter, and before reserving any output.
+	ActiveChannels.Add(Channel);
+	Scope.GuardedChannel = Channel;
+	Scope.Binder = this;
+	FNDCAccessContextInst& AccessContext = ProvidedContext ? *ProvidedContext : Channel->GetTransientAccessContext();
+	if ((!ProvidedContext && !ResolveAccessContext(AccessContext, DebugNameOwner, FirstEvent))
+		|| !AccessContext.IsValid() || GetChannel() != Channel)
+	{
+		Scope.End();
 		return false;
 	}
 
@@ -1767,30 +1381,38 @@ bool FNDCBinder::BeginWriteInternal(FNDCWriteScope& Scope, UWorld* World, FNDCAc
 	// write spawned or joined in it — which is why nothing here copies it.
 	if (!Scope.BeginWrite(World, Channel, AccessContext, Count, bVisibleToGame, bVisibleToCPU, bVisibleToGPU))
 	{
+		Scope.End();
 		return false;
 	}
+	GetVariableOffsets();
+	return true;
+}
 
-	// Held from here, so a bound function that starts another write on this channel is refused while
-	// this one still owns a slice of its buffer.
-	//
-	// A refused push is a refused WRITE. The slice above is already taken, so it goes back before
-	// this returns: carrying on with the guard unheld would leave the channel writable from inside
-	// its own write, which is the one thing the guard is for.
-	if (!PushWritingChannel(Channel))
+bool FNDCBinder::TargetsMatch() const
+{
+	if (CachedTargets.Num() != Bindings.Num())
 	{
-		Scope.EndWrite();
 		return false;
 	}
-	Scope.bGuardHeld = true;
+	for (int32 Index = 0; Index < Bindings.Num(); ++Index)
+	{
+		if (!CachedTargets[Index].Matches(Bindings[Index]))
+		{
+			return false;
+		}
+	}
+	return true;
+}
 
-	// The rows' buffer indices, resolved against whatever layout this write landed on. Niagara hands
-	// out a new layout when the channel's variables change, so comparing the pointer is the whole test.
-	const FNiagaraDataChannelLayoutInfoPtr Layout = Channel->GetLayoutInfo();
-	if (CachedLayout != Layout || VarOffsets.Num() != Bindings.Num())
+TConstArrayView<int32> FNDCBinder::GetVariableOffsets() const
+{
+	const UNiagaraDataChannel* Channel = GetChannel();
+	const FNiagaraDataChannelLayoutInfoPtr Layout = Channel ? Channel->GetLayoutInfo() : nullptr;
+	if (CachedLayout != Layout || !TargetsMatch())
 	{
 		ResolveVarOffsets(Layout);
 	}
-	return true;
+	return VarOffsets;
 }
 
 void FNDCBinder::ResolveVarOffsets(const FNiagaraDataChannelLayoutInfoPtr& Layout) const
@@ -1798,6 +1420,7 @@ void FNDCBinder::ResolveVarOffsets(const FNiagaraDataChannelLayoutInfoPtr& Layou
 	using namespace NDCBinderPrivate;
 
 	CachedLayout = Layout;
+	CachedTargets.Reset(Bindings.Num());
 	VarOffsets.Reset();
 	VarOffsets.AddUninitialized(Bindings.Num());
 
@@ -1805,6 +1428,7 @@ void FNDCBinder::ResolveVarOffsets(const FNiagaraDataChannelLayoutInfoPtr& Layou
 	for (int32 RowIndex = 0; RowIndex < Bindings.Num(); ++RowIndex)
 	{
 		const FNDCVariableBinding& Binding = Bindings[RowIndex];
+		CachedTargets.Add(FNDCVariableTarget{Binding.VarName, Binding.Type, Binding.EnumDef.Get()});
 		VarOffsets[RowIndex] = INDEX_NONE;
 		if (!GameDataLayout || Binding.VarName.IsNone() || Binding.Type == ENDCVariableType::Unsupported)
 		{
@@ -1822,7 +1446,12 @@ void FNDCBinder::ResolveVarOffsets(const FNiagaraDataChannelLayoutInfoPtr& Layou
 		// TMap, so which of the two a scan meets first is hash order rather than authoring order —
 		// stopping at the first name would leave one of the two rows silently unresolved, and which
 		// one would not be stable. FindVariableBuffer scans the whole map; matching it is the point.
-		const FNiagaraTypeDefinition WantedType = FNDCVariableBinding::NiagaraTypeFromVariableType(Binding.Type);
+		FNDCVariableTarget Target;
+		if (!FNDCVariableTarget::Find(GetChannel(), Binding, Target))
+		{
+			continue;
+		}
+		const FNiagaraTypeDefinition WantedType = FNDCVariableBinding::NiagaraTypeFromVariableType(Target.Type);
 		for (const TPair<FNiagaraVariableBase, int32>& Pair : GameDataLayout->VariableIndices)
 		{
 			if (Pair.Key.GetName() != Binding.VarName)
@@ -1842,48 +1471,30 @@ void FNDCBinder::ResolveVarOffsets(const FNiagaraDataChannelLayoutInfoPtr& Layou
 
 bool FNDCBinder::WriteWithContext(UWorld* World, FNDCAccessContextInst& AccessContext, const UObject* FunctionOwner, FConstStructView EventData) const
 {
-	using namespace NDCBinderPrivate;
-
-	// Every reflected call below runs arbitrary author code, so a write can be re-entered — a bound
-	// getter that triggers another cue, say. Niagara hands out one shared writer per channel handler
-	// (UNiagaraDataChannelHandler::GetDataChannelWriter) and one shared scratch access context per
-	// channel, so a nested write would call BeginWrite on the very object the outer loop is still
-	// filling. Dropping the inner write keeps the outer one whole, which is the failure an author can
-	// actually see and fix.
-	if (!IsInGameThread())
-	{
-		WarnOnce(FunctionOwner, NAME_None, TEXT("Thread"), TEXT("WriteWithContext must be called on the game thread"));
-		return false;
-	}
-	if (FunctionOwner && !IsValid(FunctionOwner))
-	{
-		WarnOnce(FunctionOwner, NAME_None, TEXT("Owner"), TEXT("the function owner is pending kill or garbage — the write is skipped"));
-		return false;
-	}
-	const UNiagaraDataChannel* Channel = GetChannel();
-	if (CannotWriteChannelNow(Channel))
-	{
-		WarnOnce(FunctionOwner, NAME_None, TEXT("Reentrancy"),
-			TEXT("a bound function started another write to the channel this one is still filling — the nested write is skipped"));
-		return false;
-	}
-	const FChannelWriteScope WriteScope(Channel);
-
-	return WriteContextAndBindings(World, AccessContext, FunctionOwner, MakeArrayView(&EventData, 1));
+	return WriteContextAndBindings(World, &AccessContext, FunctionOwner, MakeArrayView(&EventData, 1));
 }
 
-bool FNDCBinder::WriteContextAndBindings(UWorld* World, FNDCAccessContextInst& AccessContext, const UObject* FunctionOwner, TConstArrayView<FConstStructView> EventData) const
+bool FNDCBinder::WriteContextAndBindings(UWorld* World, FNDCAccessContextInst* ProvidedContext, const UObject* FunctionOwner, TConstArrayView<FConstStructView> EventData) const
 {
-	// The unchecked pair: this call already holds the channel's write scope, and asking the public
-	// forms would have them refuse the write for exactly that reason. The scope ends with this frame,
-	// which is what hands the buffer back to Niagara.
-	FNDCWriteScope Scope;
-	if (!BeginWriteInternal(Scope, World, AccessContext, EventData.Num(), FunctionOwner))
+	if (!IsInGameThread() || EventData.IsEmpty())
 	{
 		return false;
 	}
-	// One pass per element, each with its own event data: that is the only thing that differs between
-	// them, and it is what the rows read.
+	for (int32 Index = 0; Index < EventData.Num(); ++Index)
+	{
+		if (EventData[Index].IsValid() && EventData[Index].GetScriptStruct() != EventDataType)
+		{
+			NDCBinderPrivate::WarnOnce(FunctionOwner, NAME_None, TEXT("EventDataType"),
+				*FString::Printf(TEXT("the event data at index %d does not match the declared EventDataType"), Index));
+			break;
+		}
+	}
+
+	FNDCWriteScope Scope;
+	if (!BeginWriteInternal(Scope, World, ProvidedContext, EventData.Num(), FunctionOwner, EventData[0]))
+	{
+		return false;
+	}
 	for (int32 Index = 0; Index < EventData.Num(); ++Index)
 	{
 		WriteBindingsInternal(Scope, Index, FunctionOwner, EventData[Index]);
@@ -1907,7 +1518,10 @@ void FNDCBinder::WriteBindings(FNDCWriteScope& Scope, int32 Index, const UObject
 		WarnOnce(FunctionOwner, NAME_None, TEXT("Owner"), TEXT("the function owner is pending kill or garbage — the rows are skipped"));
 		return;
 	}
-	WriteBindingsInternal(Scope, Index, FunctionOwner, EventData);
+	if (Scope.Binder == this && Scope.GuardedChannel == GetChannel() && Scope.CachedLayout == CachedLayout && TargetsMatch())
+	{
+		WriteBindingsInternal(Scope, Index, FunctionOwner, EventData);
+	}
 }
 
 void FNDCBinder::WriteBindingsInternal(FNDCWriteScope& Scope, int32 Index, const UObject* FunctionOwner, FConstStructView EventData) const
@@ -1915,7 +1529,7 @@ void FNDCBinder::WriteBindingsInternal(FNDCWriteScope& Scope, int32 Index, const
 	using namespace NDCBinderPrivate;
 
 	const FNiagaraDataChannelGameDataPtr& Data = Scope.GetData();
-	if (!Scope.IsWriting() || !Data.IsValid() || VarOffsets.Num() != Bindings.Num())
+	if (!Scope.IsWriting() || Index < 0 || Index >= Scope.GetCount() || VarOffsets.Num() != Bindings.Num())
 	{
 		return;
 	}
@@ -1934,62 +1548,21 @@ void FNDCBinder::WriteBindingsInternal(FNDCWriteScope& Scope, int32 Index, const
 			continue;
 		}
 
-		// Function-sourced rows call out to the owner and the returned value stays alive in the call
-		// scope until the end of this iteration; constant rows leave the call empty.
-		UFunction* Func = nullptr;
-		if (Binding.Source == ENDCValueSource::Function)
+		FBindingValue Source;
+		if (Binding.Source == ENDCValueSource::Function
+			&& !Source.ReadGetter(*this, Binding.ValueFunctionCache, Binding.BoundFunction, Binding.VarName,
+				FunctionOwner, EventData, nullptr, Binding.Type, Binding.EnumDef))
 		{
-			Func = FindValueFunction(*this, Binding, FunctionOwner);
-			if (!Func)
-			{
-				continue;
-			}
+			continue;
 		}
-
-		const FBoundFunctionCall Call(FunctionOwner, Func, EventData);
-		const void* ReturnAddr = Call.GetReturnValue();
-		const FProperty* ReturnProp = Call.GetReturnProperty();
-
-		// An event data row reads the member instead, into the same pair the cases below already
-		// consume — no call, no parameter block, nothing to destroy. The type is re-checked rather
-		// than trusted from the picker, for the same reason every other binding is: the row stores a
-		// bare name and the struct it names can change underneath it.
-		if (Binding.Source == ENDCValueSource::EventData)
+		if (Binding.Source == ENDCValueSource::EventData
+			&& !Source.ReadField(*this, Binding.EventFieldCache, Binding.BoundEventDataField, Binding.VarName,
+				FunctionOwner, EventData, Binding.Type, Binding.EnumDef))
 		{
-			// Both halves — the name walk and the type check — answer the same thing every write for a
-			// given event data struct, and the row is skipped on either. So they run once and what is
-			// remembered is the usable field, or null for "skip this row", which the warning above has
-			// already explained by then.
-			const FProperty* Field = nullptr;
-			int32 FieldOffset = 0;
-			if (!Binding.EventFieldCache.TryGet(EventDataType, Binding.BoundEventDataField, Field, Binding.Type, Binding.EnumDef, &FieldOffset))
-			{
-				if (!ResolveFieldPath(EventDataType, Binding.BoundEventDataField, Field, FieldOffset)
-					|| !IsPropertyCompatibleWithVariableType(Field, Binding.Type, Binding.EnumDef))
-				{
-					WarnOnce(FunctionOwner, Binding.BoundEventDataField, Binding.VarName,
-						Field ? TEXT("the event data field's type does not match the channel variable — the row is skipped")
-							  : TEXT("the event data has no such field — the row is skipped"));
-					Field = nullptr;
-					FieldOffset = 0;
-				}
-				Binding.EventFieldCache.Store(EventDataType, Binding.BoundEventDataField, Field, Binding.Type, Binding.EnumDef, FieldOffset);
-			}
-			if (!Field)
-			{
-				continue;
-			}
-			if (!EventData.IsValid() || EventData.GetScriptStruct() != EventDataType)
-			{
-				// Nothing to read from. WriteToChannel already warned about the mismatch; leaving the
-				// row's constant standing beats writing a value read out of the wrong struct.
-				continue;
-			}
-			ReturnProp = Field;
-			// The resolved offset, not ContainerPtrToValuePtr: for a nested path the leaf's own offset
-			// is measured from the struct it sits in, not from the event data.
-			ReturnAddr = static_cast<const uint8*>(EventData.GetMemory()) + FieldOffset;
+			continue;
 		}
+		const void* ReturnAddr = Source.Address;
+		const FProperty* ReturnProp = Source.Property;
 
 		// Each case starts from the binding's constant and lets a function return replace it.
 		switch (Binding.Type)
@@ -2090,85 +1663,16 @@ void FNDCBinder::WriteBindingsInternal(FNDCWriteScope& Scope, int32 Index, const
 #if WITH_EDITOR
 namespace NDCBinderPrivate
 {
-	static TSet<FName> GatherChannelVarNames(const UNiagaraDataChannel* Channel)
+	static bool IsStaleVariableRow(const FNDCVariableBinding& Row, const UNiagaraDataChannel* Channel)
 	{
-		TSet<FName> Names;
-		for (const FNiagaraDataChannelVariable& Var : Channel->GetVariables())
-		{
-			if (Var.IsValid())
-			{
-				Names.Add(Var.GetName());
-			}
-		}
-		return Names;
-	}
-
-	/**
-	 * What "stale" means, stated once.
-	 *
-	 * A payload row is stale when the channel has no variable of that name; a context row is stale
-	 * when the channel's access context has no such field. Both PruneStaleBindings and the test that
-	 * predicts it read these, rather than each spelling the rule out — the panel's warning and the
-	 * removal it offers have to be the same claim, and two copies of a rule are two chances to drift.
-	 */
-	static bool IsStaleVariableRow(const FNDCVariableBinding& Row, const TSet<FName>& ChannelVarNames)
-	{
-		return !ChannelVarNames.Contains(Row.VarName);
+		FNDCVariableTarget Target;
+		return !FNDCVariableTarget::Find(Channel, Row, Target);
 	}
 
 	static bool IsStaleContextRow(const FNDCContextBinding& Row, const UScriptStruct* ContextType)
 	{
-		return !ContextType || !ContextType->FindPropertyByName(Row.FieldName);
-	}
-
-	/**
-	 * Records, on each context row, the flag its field is gated behind.
-	 *
-	 * Only records. The flag itself is the author's checkbox and is left exactly as they set it —
-	 * a row that binds a field whose gate is clear writes the field and changes nothing, and the
-	 * panel marks that rather than quietly fixing it.
-	 *
-	 * Re-resolved on every sync rather than only when a row is created, so a row authored before the
-	 * pairing was understood — or against a channel whose context has since changed — picks up the
-	 * right flag instead of silently keeping a stale one.
-	 *
-	 * A row the context type has no field for is REMOVED here, which is the one place the writer
-	 * deletes a row without being asked. A payload row in that state is kept, because it has a row in
-	 * the panel: it can be seen, explained and deleted on purpose. A context row has none — the panel
-	 * draws a row per context FIELD and finds the binding for it, so a binding whose field is gone is
-	 * invisible. Keeping it would leave an author with a compile error they cannot see the cause of
-	 * and cannot clear. Nothing is lost that was reachable.
-	 *
-	 * The null guard above is load-bearing: with no channel there is no context type, and every row
-	 * would look stale.
-	 *
-	 * Returns true when anything changed.
-	 */
-	static bool SyncContextRows(const UScriptStruct* ContextType, TArray<FNDCContextBinding>& Rows)
-	{
-		if (!ContextType)
-		{
-			return false;
-		}
-
-		bool bChanged = Rows.RemoveAll([ContextType](const FNDCContextBinding& Row)
-			{ return IsStaleContextRow(Row, ContextType); }) > 0;
-
-		for (FNDCContextBinding& Row : Rows)
-		{
-			const FProperty* Field = ContextType->FindPropertyByName(Row.FieldName);
-			if (!Field)
-			{
-				continue;
-			}
-			const FName Flag = FNDCBinder::ResolveContextFieldEnableFlag(ContextType, Field);
-			if (Row.EnableFlagField != Flag)
-			{
-				Row.EnableFlagField = Flag;
-				bChanged = true;
-			}
-		}
-		return bChanged;
+		const FProperty* Field = ContextType ? ContextType->FindPropertyByName(Row.FieldName) : nullptr;
+		return !Field || !Field->HasMetaData(TEXT("NDCAccessContextInput"));
 	}
 
 	/** Builds what Bindings should look like for Channel; returns true when that differs from Bindings. */
@@ -2195,28 +1699,17 @@ namespace NDCBinderPrivate
 
 			const FNDCVariableBinding* Existing = Bindings.FindByPredicate([VarName](const FNDCVariableBinding& B) { return B.VarName == VarName; });
 			FNDCVariableBinding& Row = OutSynced.Add_GetRef(Existing ? *Existing : FNDCVariableBinding());
-			Row.VarName = VarName;
-			Row.Type = FNDCVariableBinding::VariableTypeFromNiagaraType(Var.GetType());
-			Row.EnumDef = Row.Type == ENDCVariableType::Enum ? Var.GetType().GetEnum() : nullptr;
+			const FNDCVariableTarget Target = FNDCVariableTarget::FromVariable(VarName, Var.GetType());
+			if (Existing && Existing->HasAuthoredContent())
+			{
+				continue;
+			}
+			Row.VarName = Target.Name;
+			Row.Type = Target.Type;
+			Row.EnumDef = Target.Enum;
 		}
 
-		// Rows for variables the channel no longer has survive here, at the end, if anyone put anything
-		// into them — a binding, or a constant they changed. A row holding neither is dropped.
-		//
-		// The panel gives every channel variable a row whether the author wants one or not, so every
-		// asset on a channel holds a row per variable, most of them untouched. Keeping all of those
-		// when a variable is removed would put a stale row — and the compile error that comes with it,
-		// see ValidateBindings — into every asset on that channel, including the ones that never
-		// mentioned the variable. The cost of removing a variable would then scale with how popular
-		// the channel is rather than with who used the thing removed, which is a toll on editing the
-		// channel at all.
-		//
-		// A row someone authored is the opposite case: a getter written for that variable, a field
-		// pointed at, a number typed in. That is work, it cannot be guessed back, and an author who
-		// renames a channel variable would otherwise find the value they chose gone from every asset
-		// with no sign it had ever been there.
-		//
-		// The paths that reach this all hold a channel, so a cleared channel never gets here.
+		// Keep authored orphans for explicit repair. Drop untouched generated rows.
 		for (const FNDCVariableBinding& Binding : Bindings)
 		{
 			bool bAlreadySeen = false;
@@ -2265,7 +1758,6 @@ bool FNDCBinder::SyncBindingsWithChannel()
 	}
 
 
-	bChanged |= NDCBinderPrivate::SyncContextRows(ContextType.Get(), ContextBindings);
 
 	TArray<FNDCVariableBinding> Synced;
 	if (NDCBinderPrivate::BuildSyncedBindings(Channel, Bindings, Synced))
@@ -2290,12 +1782,6 @@ bool FNDCBinder::NeedsBindingSync() const
 
 	// Asked of a copy rather than reimplemented as a read-only test: a dry run that answers by a
 	// different route than the run it predicts is how the two stop agreeing.
-	TArray<FNDCContextBinding> ContextRows = ContextBindings;
-	if (NDCBinderPrivate::SyncContextRows(Channel->GetAccessContextType().Get(), ContextRows))
-	{
-		return true;
-	}
-
 	TArray<FNDCVariableBinding> Synced;
 	return NDCBinderPrivate::BuildSyncedBindings(Channel, Bindings, Synced);
 }
@@ -2311,11 +1797,10 @@ bool FNDCBinder::PruneStaleBindings()
 	// A context row survives the switch only if the new channel's context still has that field. The
 	// same reasoning as the payload rows: a row naming a field this context does not have is not a
 	// binding an author could fix, it is one they made against a channel they have now left.
-	const TSet<FName> ChannelVarNames = NDCBinderPrivate::GatherChannelVarNames(Channel);
 	const UScriptStruct* ContextType = Channel->GetAccessContextType().Get();
 
-	bool bRemoved = Bindings.RemoveAll([&ChannelVarNames](const FNDCVariableBinding& B)
-		{ return NDCBinderPrivate::IsStaleVariableRow(B, ChannelVarNames); }) > 0;
+	bool bRemoved = Bindings.RemoveAll([Channel](const FNDCVariableBinding& B)
+		{ return NDCBinderPrivate::IsStaleVariableRow(B, Channel); }) > 0;
 	bRemoved |= ContextBindings.RemoveAll([ContextType](const FNDCContextBinding& B)
 		{ return NDCBinderPrivate::IsStaleContextRow(B, ContextType); }) > 0;
 
@@ -2329,18 +1814,6 @@ bool FNDCBinder::HasStaleBindings() const
 	return CountStaleBindings() > 0;
 }
 
-TSet<FName> FNDCBinder::GetChannelVariableNames() const
-{
-	const UNiagaraDataChannel* Channel = GetChannel();
-	return Channel ? NDCBinderPrivate::GatherChannelVarNames(Channel) : TSet<FName>();
-}
-
-bool FNDCBinder::IsBindingStale(const FNDCVariableBinding& Row, const TSet<FName>& ChannelVariableNames)
-{
-	// The gate the header explains: no names is no channel, and nothing is stale against nothing.
-	return !ChannelVariableNames.IsEmpty() && NDCBinderPrivate::IsStaleVariableRow(Row, ChannelVariableNames);
-}
-
 int32 FNDCBinder::CountStaleBindings() const
 {
 	const UNiagaraDataChannel* Channel = GetChannel();
@@ -2352,13 +1825,12 @@ int32 FNDCBinder::CountStaleBindings() const
 	// The same two predicates PruneStaleBindings removes by, not a second reading of them: a test that
 	// predicts a change by a different route than the change itself is how the two stop agreeing.
 	// NeedsBindingSync answers its own question by dry-running the sync for exactly this reason.
-	const TSet<FName> ChannelVarNames = NDCBinderPrivate::GatherChannelVarNames(Channel);
 	const UScriptStruct* ContextType = Channel->GetAccessContextType().Get();
 
 	int32 NumStale = 0;
 	for (const FNDCVariableBinding& Row : Bindings)
 	{
-		NumStale += NDCBinderPrivate::IsStaleVariableRow(Row, ChannelVarNames) ? 1 : 0;
+		NumStale += NDCBinderPrivate::IsStaleVariableRow(Row, Channel) ? 1 : 0;
 	}
 	for (const FNDCContextBinding& Row : ContextBindings)
 	{

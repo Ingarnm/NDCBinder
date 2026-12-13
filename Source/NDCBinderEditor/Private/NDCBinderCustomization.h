@@ -19,8 +19,8 @@ class SWidget;
  * button next to it offers the owning class's compatible functions. Unlink icon when unbound, Link
  * icon plus the function name when bound, and a magnifier to jump to the implementation.
  *
- * Rows for variables that no longer exist in the channel are kept and marked; an explicit channel
- * switch prunes them.
+ * Inspection never mutates the writer. Assigning a channel or choosing Sync updates the
+ * layout. Authored conflicts remain visible for explicit repair or discard.
  */
 class FNDCBinderCustomization : public IPropertyTypeCustomization
 {
@@ -37,7 +37,7 @@ public:
 
 private:
 	/** Syncs bindings with the channel on every edited instance and collects the channel variable names (for stale-row marking). */
-	void SyncBindings(const TSharedRef<IPropertyHandle>& StructPropertyHandle, TSet<FName>& OutChannelVarNames);
+	static void SyncBindings(const TSharedRef<IPropertyHandle>& StructPropertyHandle);
 
 	/** Banner naming the Event Data Type as the cause when it is what invalidated the bindings; hidden otherwise. */
 	void BuildEventDataTypeWarningRow(IDetailChildrenBuilder& ChildBuilder, const TSharedRef<IPropertyHandle>& StructPropertyHandle) const;

@@ -26,18 +26,21 @@ Embeds a `FNDCBinder` struct on any `UObject` (GameplayCue, Ability, Component, 
 
 ## Binding rules and limits
 
-- **Getter signatures:** Must be `T Func()` or `T Func(const FEventData& EventData)` (when Event Data Type is set), marked `const` or Pure, and NOT editor-only, replicated, or a delegate signature.
-  - **Event Data parameter MUST be by `const` reference** (by value copies per call; mutable reference is refused). Use **Create Binding** in the Details menu because the graph editor cannot express const-ref struct parameters manually.
-  - Return type must match the row type (only child-struct slicing to parent and soft-object-ref resolution coerce).
+- Getters return a compatible value and are const or pure. Reject replicated functions, editor-only functions and delegate signatures. Allow zero parameters or one event struct of the declared type by value or const reference. **Create Binding** generates the const reference form. Both signatures receive an owned copy. Prefer direct event fields for simple reads.
+- Preload soft references used to populate hard object fields. An unresolved nonempty path leaves the authored value unchanged and warns once. A valid null answer declines the write only for a required object input.
+- Batches resolve one context from element zero. Group events by attachment, system and routing. Never reuse a live manual scope or pass it to another binder.
 - **Supported row types (12):** `bool`, `int32`, `float`, `vector2D`, `vector`, `vector4`, `quat`, `linear color`, `position`, `enum`, `spawn info`, and `id`. Other channel variables show as unsupported and are skipped.
 - **Event data paths:** Nested struct fields (e.g. `EffectContext.Origin`) are supported and stop at a struct; static array members cannot be bound directly (use a getter).
 
+- Payload reset matches the parent by `FNDCVariableTarget` (name, logical type and enum). Without a match, restore a fresh unbound row with the same target. Only the active source and value control arrow visibility. Keep stale rows on the explicit repair path.
+
 ## Access Context & validation gotchas
 
-- **`Transient` Access Context fields** (`Owning Component`, `Location`) have no serializable constant — they are bind-only. Spatially bucketed channels still need a location set or bound.
-- **`Required` checkbox** (on object-valued fields): skips the entire write only on a genuine `nullptr` return; a broken binding does **not** decline the write (it skips the row and keeps the authored value).
-- **Gated fields:** `NDCBinder` never flips `bOverrideSystemToSpawn` or similar gate booleans; binding a field with its gate unchecked displays a warning that the channel will ignore it.
-- **Stale rows fail compilation and validation:** Renaming a getter or removing a channel variable fails **Blueprint compilation** and **Validate Assets** if the stale row holds a binding or typed value (delete it via the row's bin button). Stale empty rows are dropped silently.
+- Use the channel's `NDCAccessContextInput` inventory. Persistent editable inputs use native widgets, including simple boolean edit conditions. A pre-existing source on an omitted input stays visible. There is no project hide list.
+- Give each transient bool a separate checkbox. Compare its effective value with the inherited constant or native default. If there is no inherited source, manually returning to the default clears the sparse row. Existing redundant constants stay untouched on inspection. Other transient inputs such as Location and Owning Component are binding only.
+- Reset to Default restores sources by input name. Compare persistent values and their inline edit conditions against the same context type on the parent, falling back to a freshly initialized context of the selected type. A function or event binding can itself be an override.
+- **Override Location** is independent of Location. Keep it checked when the event position must win over the owning component. Missing location data can then select the origin. Never derive a gate from a field name or change a second input when binding.
+- Opening Details preserves serialized values. Use **Sync channel rows** after a schema change. Authored rows with missing targets, incompatible logical types or a different enum require explicit repair or discard. Verify both compilation and asset validation.
 
 ## Verification
 

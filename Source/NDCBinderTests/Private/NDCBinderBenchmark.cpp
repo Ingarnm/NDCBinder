@@ -487,16 +487,15 @@ TArray<FString> NDCBinderBenchmark::Run(UWorld* World)
 	FNDCAccessContext& Ctx = Context.GetChecked<FNDCAccessContext>();
 
 	const FNDCContextBinding FunctionRow = FNDCContextBinding::Make(
-		TEXT("Location"), TEXT("PerfGetVector"), /*bRequired=*/ false, TEXT("bOverrideLocation"));
+		TEXT("Location"), TEXT("PerfGetVector"));
 	const FNDCContextBinding EventDataRow = FNDCContextBinding::MakeFromEventData(
-		TEXT("Location"), TEXT("Location"), /*bRequired=*/ false, TEXT("bOverrideLocation"));
+		TEXT("Location"), TEXT("Location"));
 
 	//~ One row, three ways.
 
 	const double DirectNs = TimeNs(Iterations, [&]()
 	{
 		Ctx.Location = Host->PerfGetVectorDirect(EventData);
-		Ctx.bOverrideLocation = true;
 		Sink += Ctx.Location.X;
 	});
 
@@ -512,22 +511,19 @@ TArray<FString> NDCBinderBenchmark::Run(UWorld* World)
 		Sink += Ctx.Location.X;
 	});
 
-	//~ What the event data parameter's SHAPE costs, isolated.
-	//~
-	//~ These two host functions differ in exactly one thing: `const FNDCBinderTestContext&` against
-	//~ `FNDCBinderTestContext`. Same return type, same const-ness, same plain UFUNCTION dispatch — so
-	//~ the difference between the two numbers is the deep copy of the event data struct and nothing
-	//~ else. The call path aliases a const reference and copies everything else
-	//~ (FNDCBinder::GetEventDataPassing), which is why the details panel generates the
-	//~ const-reference shape rather than the by-value one a Blueprint pin gives by default.
-	//~
-	//~ It is a FLOOR for what that decision is worth, not the figure: this struct owns one array, and
-	//~ a real event data struct owns more of them — FGameplayCueParameters carries two tag containers
-	//~ and a shared pointer, each with its own copy to make and destroy.
+	// Isolate the owned copy from dispatch. Both supported signatures use this operation.
+	const FStructProperty* EventParameter = CastFieldChecked<FStructProperty>(
+		Host->FindFunctionChecked(TEXT("ConstEventDataRef"))->ChildProperties);
+	const double CopyNs = TimeNs(Iterations, [&]()
+	{
+		FNDCBinderTestContext Copy;
+		EventParameter->CopyCompleteValue(&Copy, &EventData);
+		Sink += Copy.Tags.Num();
+	});
 	const FNDCContextBinding ConstRefRow = FNDCContextBinding::Make(
-		TEXT("Location"), TEXT("ConstEventDataRef"), /*bRequired=*/ false, TEXT("bOverrideLocation"));
+		TEXT("Location"), TEXT("ConstEventDataRef"));
 	const FNDCContextBinding ByValueRow = FNDCContextBinding::Make(
-		TEXT("Location"), TEXT("EventDataOnly"), /*bRequired=*/ false, TEXT("bOverrideLocation"));
+		TEXT("Location"), TEXT("EventDataOnly"));
 
 	const double ConstRefNs = TimeNs(Iterations, [&]()
 	{
@@ -742,8 +738,8 @@ TArray<FString> NDCBinderBenchmark::Run(UWorld* World)
 	Report.Add(FString::Printf(TEXT("per row  | bound to event data field: %7.1f ns  (+%.1f ns)"), EventDataNs, EventDataNs - DirectNs));
 	Report.Add(FString::Printf(TEXT("per row  | bound to a function      : %7.1f ns  (+%.1f ns)"), FunctionNs, FunctionNs - DirectNs));
 	Report.Add(FString::Printf(TEXT("  detail | event data by const ref  : %7.1f ns  (the shape the panel generates)"), ConstRefNs));
-	Report.Add(FString::Printf(TEXT("  detail | event data by value      : %7.1f ns  (+%.1f ns, x%.2f — one copied array; a real cue struct owns more)"),
-		ByValueNs, ByValueNs - ConstRefNs, ByValueNs / FMath::Max(ConstRefNs, KINDA_SMALL_NUMBER)));
+	Report.Add(FString::Printf(TEXT("  detail | event data by value      : %7.1f ns"), ByValueNs));
+	Report.Add(FString::Printf(TEXT("  detail | owned copy (one array)   : %7.1f ns"), CopyNs));
 	Report.Add(FString::Printf(TEXT("  detail | event data name lookup   : %7.1f ns  (%.0f%% of an event data row)"),
 		FindFieldNs, 100.0 * FindFieldNs / FMath::Max(EventDataNs, KINDA_SMALL_NUMBER)));
 	Report.Add(FString::Printf(TEXT("  detail | editor-only cache recheck: %7.1f ns  (%.0f%% of a function row; absent in Shipping)"),
@@ -807,9 +803,10 @@ void NDCBinderBenchmark::RunIfRequestedOnCommandLine()
 				return;
 			}
 			bRan = true;
-			FWorldDelegates::OnWorldTickStart.Remove(TickHandle);
-			TickHandle.Reset();
 
 			FFileHelper::SaveStringArrayToFile(Run(World), *OutPath);
+			// Removing the delegate can destroy its captured path immediately.
+			FWorldDelegates::OnWorldTickStart.Remove(TickHandle);
+			TickHandle.Reset();
 		});
 }

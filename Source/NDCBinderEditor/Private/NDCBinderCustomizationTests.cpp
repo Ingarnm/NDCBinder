@@ -19,7 +19,17 @@
 #include "EdGraph/EdGraph.h"
 #include "EdGraphSchema_K2.h"
 #include "K2Node_MakeStruct.h"
+#include "K2Node_BreakStruct.h"
+#include "K2Node_CallArrayFunction.h"
+#include "K2Node_FunctionEntry.h"
+#include "K2Node_VariableGet.h"
+#include "BlueprintActionFilter.h"
+#include "BlueprintActionDatabase.h"
+#include "BlueprintFieldNodeSpawner.h"
+#include "Kismet2/BlueprintEditorUtils.h"
+#include "NDCBinderLibrary.h"
 #include "Engine/Blueprint.h"
+#include "Engine/BlueprintGeneratedClass.h"
 #include "Framework/MultiBox/MultiBoxBuilder.h"
 #include "Kismet2/KismetEditorUtilities.h"
 #include "NDCBinder.h"
@@ -29,6 +39,15 @@
 #if WITH_DEV_AUTOMATION_TESTS
 
 #include "Misc/AutomationTest.h"
+#include "PropertyEditorModule.h"
+#include "PropertyHandle.h"
+#include "IPropertyRowGenerator.h"
+#include "IDetailTreeNode.h"
+#include "IDetailPropertyRow.h"
+#include "Editor.h"
+#include "Editor/Transactor.h"
+#include "UObject/StructOnScope.h"
+#include "NiagaraDataChannelAsset.h"
 
 /**
  * The bind menu's event data section, built for real.
@@ -83,13 +102,6 @@ bool FNDCBinderEventDataMenuTest::RunTest(const FString& Parameters)
 }
 
 
-/**
- * The one rule the plugin ships with, and the shape of the key it is written in.
- *
- * The key is the point: a bare name — which this used to be — hides a field of that name on ANY
- * context, and misses the same field under another name on another one. So what is asserted here is
- * not "bReturnExistingSystems is hidden" but where the rule does and does not reach.
- */
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FNDCBinderHiddenContextFieldTest,
 	"NDCBinder.Editor.HiddenContextFields",
@@ -99,34 +111,29 @@ bool FNDCBinderHiddenContextFieldTest::RunTest(const FString& Parameters)
 {
 	using namespace NDCBinderCustomizationPrivate;
 
-	const UScriptStruct* const Context = FNDCAccessContext::StaticStruct();
-	const UScriptStruct* const Base = FNDCAccessContextBase::StaticStruct();
-	const UScriptStruct* const Burst = FNDCAccessContext_GameplayBurst::StaticStruct();
-
-	const FProperty* const Hidden = Context->FindPropertyByName(TEXT("bReturnExistingSystems"));
-	const FProperty* const Shown = Context->FindPropertyByName(TEXT("Location"));
-	if (!Hidden || !Shown)
+	const auto* Type = FNDCAccessContext_GameplayBurst::StaticStruct();
+	auto Mode = [](const TArray<FContextRow>& Rows, FName Name)
 	{
-		AddError(TEXT("FNDCAccessContext no longer has the fields this test is written against"));
-		return false;
+		const auto* Row = Rows.FindByPredicate([Name](const FContextRow& Item) { return Item.Field->GetFName() == Name; });
+		return Row ? Row->Mode : EContextMode::Hidden;
+	};
+	const auto Rows = DescribeContextRows(Type, {});
+	TestTrue(TEXT("location is binding only"), Mode(Rows, TEXT("Location")) == EContextMode::Binding);
+	TestTrue(TEXT("override gets a separate checkbox"), Mode(Rows, TEXT("bOverrideLocation")) == EContextMode::Boolean);
+	TestTrue(TEXT("a native input keeps its widget"), Mode(Rows, TEXT("SystemToSpawn")) == EContextMode::Native);
+	TestTrue(TEXT("explicit inline gate has no duplicate row"), Mode(Rows, TEXT("bOverrideSystemToSpawn")) == EContextMode::Hidden);
+	TestTrue(TEXT("non-editable input is omitted"), Mode(Rows, TEXT("bReturnExistingSystems")) == EContextMode::Hidden);
+	TestTrue(TEXT("outputs are absent"), Mode(Rows, TEXT("SpawnedSystems")) == EContextMode::Hidden);
+	const auto Existing = DescribeContextRows(Type, { FNDCContextBinding::Make(TEXT("bReturnExistingSystems"), TEXT("GetFlag")) });
+	TestTrue(TEXT("existing source remains accessible"), Mode(Existing, TEXT("bReturnExistingSystems")) == EContextMode::Binding);
+	if (const auto* Custom = FindObject<UScriptStruct>(nullptr, TEXT("/Script/NDCBinderTests.NDCBinderTestAccess")))
+	{
+		const auto CustomRows = DescribeContextRows(Custom, {});
+		TestTrue(TEXT("custom transient bool"), Mode(CustomRows, TEXT("bIndependent")) == EContextMode::Boolean);
+		TestTrue(TEXT("custom transient string"), Mode(CustomRows, TEXT("Label")) == EContextMode::Binding);
+		TestTrue(TEXT("compound expression is left to the property editor"),
+			FNDCBinder::ResolveContextFieldEnableFlag(Custom, Custom->FindPropertyByName(TEXT("Conditional"))).IsNone());
 	}
-
-	TestTrue(TEXT("the shipped rule hides the field on the context that declares it"),
-		IsHiddenContextField(Context, *Hidden));
-	// The rule is written against the declaring type, so everything derived from it inherits both the
-	// field and the reason. This is the half a bare name got right by accident.
-	TestTrue(TEXT("and on a context derived from it"),
-		IsHiddenContextField(Burst, *Hidden));
-	// And this is the half it got wrong: a rule does not reach a type that is not below the one it
-	// names, even when the name would have matched.
-	TestFalse(TEXT("but not on the base, which does not declare it"),
-		IsHiddenContextField(Base, *Hidden));
-
-	TestFalse(TEXT("another field of the same context is untouched"),
-		IsHiddenContextField(Context, *Shown));
-	TestFalse(TEXT("and no context hides nothing at all"),
-		IsHiddenContextField(nullptr, *Hidden));
-
 	return true;
 }
 
@@ -192,22 +199,7 @@ bool FNDCBinderEventDataTypeHintTest::RunTest(const FString& Parameters)
 }
 
 
-/**
- * What a generated getter's event data parameter compiles down to.
- *
- * The one thing this asserts is invisible everywhere else: whether the parameter arrives as a const
- * reference, which the call path aliases, or by value, which it deep copies once per bound row per
- * write. Both compile, both bind, both produce identical results, and a designer reading the graph
- * cannot tell them apart — so nothing but this test would notice the flags in MakeEventDataPinType
- * going away.
- *
- * The other two shapes are here as the reason it cannot be left to the author: by value is what a
- * hand-made pin gives, and a reference WITHOUT const — the only thing the Blueprint UI's
- * "Pass-by-Reference" checkbox can produce — is not bindable at all.
- *
- * A whole Blueprint is compiled rather than the pin type inspected, because the pin flags are not
- * the claim; what the Kismet compiler does with them is.
- */
+// Check the compiled signature, including both controls for the reference and const flags.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FNDCBinderGeneratedBindingSignatureTest,
 	"NDCBinder.Editor.GeneratedBindingSignature",
@@ -286,8 +278,7 @@ bool FNDCBinderGeneratedBindingSignatureTest::RunTest(const FString& Parameters)
 		return false;
 	}
 
-	// The claim. ByValue here would mean a deep copy of the event data struct on every bound call.
-	TestEqual(TEXT("the generated event data parameter is a const reference, so the call aliases it"),
+	TestEqual(TEXT("the generated event data parameter is a const reference"),
 		(int32)FNDCBinder::GetEventDataPassing(GeneratedParm),
 		(int32)ENDCEventDataPassing::ByConstReference);
 
@@ -298,11 +289,18 @@ bool FNDCBinderGeneratedBindingSignatureTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("and the generated function binds"),
 		Writer.IsValidValueFunction(GeneratedFunc, ENDCVariableType::Vector));
 
-	// The controls, which are what make the assertion above mean anything: the same builder with the
-	// flags off produces the slow shape, and with only bIsReference produces one that cannot bind.
+	FNDCAccessContextInst Context;
+	Context.AccessContext.InitializeAs(FNDCAccessContext::StaticStruct());
+	FNDCAccessContext& Target = Context.GetChecked<FNDCAccessContext>();
+	Target.Location = FVector::OneVector;
+	const FNDCAccessContext Input;
+	const FNDCContextBinding Row = FNDCContextBinding::Make(TEXT("Location"), Generated);
+	Writer.ApplyContextBinding(Row, Context, Blueprint->GeneratedClass->GetDefaultObject(), FConstStructView::Make(Input));
+	TestEqual(TEXT("generated Blueprint getter supplies its return value"), Target.Location, FVector::ZeroVector);
+
 	if (const FProperty* const ByValueParm = FindEventDataParm(ByValueName))
 	{
-		TestEqual(TEXT("a plain struct pin compiles to a by-value parameter — the copy this avoids"),
+		TestEqual(TEXT("a plain struct pin compiles to a by-value parameter"),
 			(int32)FNDCBinder::GetEventDataPassing(ByValueParm),
 			(int32)ENDCEventDataPassing::ByValue);
 	}
@@ -326,19 +324,7 @@ bool FNDCBinderGeneratedBindingSignatureTest::RunTest(const FString& Parameters)
 
 	return true;
 }
-/**
- * Which of the plugin's types a Blueprint graph may create.
- *
- * Three cases gated three different ways — see the block above ENDCVariableType for why — and every
- * one of them is a single specifier away from silently coming back. The likely regression is someone
- * putting BlueprintType on a binding row "so it is easier to work with", which would put a Make node
- * for an internal row back in everyone's palette.
- *
- * The writer's Break side is checked through its metadata rather than through
- * UK2Node_BreakStruct::CanBeBroken, the one function of this group the engine does not export. That
- * turns out to be the better check anyway: it pins both halves of the mechanism — the gate is armed,
- * and what it names resolves to nothing — where the observable answer alone would not say why.
- */
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FNDCBinderGraphSurfaceTest,
 	"NDCBinder.Editor.GraphSurface",
@@ -350,25 +336,103 @@ bool FNDCBinderGraphSurfaceTest::RunTest(const FString& Parameters)
 	const UScriptStruct* const Writer = FNDCBinder::StaticStruct();
 	TestTrue(TEXT("a Blueprint may still declare a writer variable of its own"),
 		UEdGraphSchema_K2::IsAllowableBlueprintVariableType(Writer));
-	TestFalse(TEXT("but cannot assemble one with a Make node"),
-		UK2Node_MakeStruct::CanBeMade(Writer));
-	TestTrue(TEXT("a writer pin cannot be split"),
-		Writer->HasMetaData(FBlueprintMetadata::MD_NativeDisableSplitPin));
-
-	for (const FName Gate : { FBlueprintMetadata::MD_NativeMakeFunction, FBlueprintMetadata::MD_NativeBreakFunction })
+	FEdGraphPinType BinderPin;
+	BinderPin.PinCategory = UEdGraphSchema_K2::PC_Struct;
+	BinderPin.PinSubCategoryObject = FNDCBinder::StaticStruct();
+	const FName Name = MakeUniqueObjectName(GetTransientPackage(), UBlueprint::StaticClass(), TEXT("NDCGraphTest"));
+	UBlueprint* BP = FKismetEditorUtilities::CreateBlueprint(UObject::StaticClass(), GetTransientPackage(), Name, BPTYPE_Normal);
+	if (!BP || !TestTrue(TEXT("create binder variable"), FBlueprintEditorUtils::AddMemberVariable(BP, TEXT("Writer"), BinderPin)))
 	{
-		const FString Named = Writer->GetMetaData(Gate);
-		TestFalse(FString::Printf(TEXT("the writer arms %s"), *Gate.ToString()), Named.IsEmpty());
-		TestNull(FString::Printf(TEXT("and %s deliberately names nothing"), *Gate.ToString()),
-			FindObject<UFunction>(nullptr, *Named, EFindObjectFlags::ExactClass));
+		return false;
+	}
+	FEdGraphPinType EventsPin;
+	EventsPin.PinCategory = UEdGraphSchema_K2::PC_Struct;
+	EventsPin.PinSubCategoryObject = FNDCAccessContext::StaticStruct();
+	EventsPin.ContainerType = EPinContainerType::Array;
+	FBlueprintEditorUtils::AddMemberVariable(BP, TEXT("Events"), EventsPin);
+	UEdGraph* Graph = FBlueprintEditorUtils::CreateNewGraph(BP, TEXT("WriteEvents"), UEdGraph::StaticClass(), UEdGraphSchema_K2::StaticClass());
+	FBlueprintEditorUtils::AddFunctionGraph(BP, Graph, true, static_cast<UFunction*>(nullptr));
+	FKismetEditorUtilities::CompileBlueprint(BP);
+
+	// Use registered spawners with the engine's struct initialization delegates. Both
+	// views have a Blueprint. Only the graph context supplies a specific graph.
+	const auto& Actions = FBlueprintActionDatabase::Get().GetAllActions();
+	for (UScriptStruct* Type : { FNDCBinder::StaticStruct(), FNDCAccessContext::StaticStruct() })
+	{
+		int32 Matched = 0;
+		for (const auto& Entry : Actions)
+		{
+			for (const auto& Candidate : Entry.Value)
+			{
+				const auto* Spawner = Cast<UBlueprintFieldNodeSpawner>(Candidate.Get());
+				if (!Spawner || Spawner->GetField().ToUObject() != Type)
+				{
+					continue;
+				}
+				FBlueprintActionInfo Action(Entry.Key.ResolveObjectPtr(), Spawner);
+				const auto* Node = Action.GetNodeClass();
+				if (Node != UK2Node_MakeStruct::StaticClass() && Node != UK2Node_BreakStruct::StaticClass())
+				{
+					continue;
+				}
+				++Matched;
+				for (bool bContext : { false, true })
+				{
+					FBlueprintActionFilter Filter;
+					Filter.Context.Blueprints.Add(BP);
+					if (bContext)
+					{
+						Filter.Context.Graphs.Add(Graph);
+					}
+					TestEqual(FString::Printf(TEXT("%s for %s in %s"), *Node->GetName(), *Type->GetName(),
+						bContext ? TEXT("graph") : TEXT("palette")), Filter.IsFiltered(Action), Type == Writer);
+				}
+			}
+		}
+		TestEqual(FString::Printf(TEXT("registered make and break for %s"), *Type->GetName()), Matched, 2);
 	}
 
-	TestTrue(TEXT("the writer suppresses PythonScriptPlugin make lookup via ScriptDefaultMake"),
-		Writer->HasMetaData(TEXT("ScriptDefaultMake")));
-	TestTrue(TEXT("the writer suppresses PythonScriptPlugin break lookup via ScriptDefaultBreak"),
-		Writer->HasMetaData(TEXT("ScriptDefaultBreak")));
+	UClass* WriteClass = FindObject<UClass>(nullptr, TEXT("/Script/NDCBinderUncooked.K2Node_NDCWriteToDataChannel"));
+	if (!TestNotNull(TEXT("single write node"), WriteClass))
+	{
+		return false;
+	}
+	const auto* Schema = GetDefault<UEdGraphSchema_K2>();
+	auto ReadVariable = [&](FName Variable)
+	{
+		auto* Get = NewObject<UK2Node_VariableGet>(Graph);
+		Get->VariableReference.SetSelfMember(Variable);
+		Graph->AddNode(Get);
+		Get->CreateNewGuid();
+		Get->AllocateDefaultPins();
+		return Get->GetValuePin();
+	};
+	auto* Single = NewObject<UK2Node_CallFunction>(Graph, WriteClass);
+	auto* Many = NewObject<UK2Node_CallArrayFunction>(Graph);
+	Many->SetFromFunction(UNDCBinderLibrary::StaticClass()->FindFunctionByName(TEXT("WriteManyToDataChannel")));
+	for (auto* Node : { Single, static_cast<UK2Node_CallFunction*>(Many) })
+	{
+		Graph->AddNode(Node);
+		Node->CreateNewGuid();
+		Node->AllocateDefaultPins();
+		auto* Pin = Node->FindPinChecked(TEXT("Binder"));
+		TestFalse(TEXT("binder cannot split"), Schema->CanSplitStructPin(*Pin));
+		TestTrue(TEXT("connect the binder variable"), Schema->TryCreateConnection(ReadVariable(TEXT("Writer")), Pin));
+	}
+	TestTrue(TEXT("single input is a wildcard before expansion"),
+		Single->FindPinChecked(TEXT("EventData"))->PinType.PinCategory == UEdGraphSchema_K2::PC_Wildcard);
+	TestTrue(TEXT("connect event array"), Schema->TryCreateConnection(ReadVariable(TEXT("Events")), Many->FindPinChecked(TEXT("EventData"))));
+	TArray<UK2Node_FunctionEntry*> Entries;
+	Graph->GetNodesOfClass(Entries);
+	if (!TestEqual(TEXT("one function entry"), Entries.Num(), 1))
+	{
+		return false;
+	}
+	TestTrue(TEXT("run single write"), Schema->TryCreateConnection(Entries[0]->FindPinChecked(UEdGraphSchema_K2::PN_Then), Single->GetExecPin()));
+	TestTrue(TEXT("run batch write"), Schema->TryCreateConnection(Single->GetThenPin(), Many->GetExecPin()));
+	FKismetEditorUtilities::CompileBlueprint(BP);
+	TestTrue(TEXT("both connected nodes compile with empty single event data"), BP->Status != BS_Error);
 
-	// The rows: internal, and not offered anywhere a user picks a type.
 	for (const UScriptStruct* const Row : { FNDCVariableBinding::StaticStruct(), FNDCContextBinding::StaticStruct() })
 	{
 		TestFalse(FString::Printf(TEXT("%s is not offered as a Blueprint variable type"), *Row->GetName()),
@@ -389,23 +453,6 @@ bool FNDCBinderGraphSurfaceTest::RunTest(const FString& Parameters)
 	return true;
 }
 
-/**
- * Which bool a context row flips, and where that answer comes from.
- *
- * Two paths, and Niagara's own context exercises both: SystemToSpawn states its gate outright in an
- * EditCondition, while Location states nothing and is paired by the bOverride<Field> convention —
- * which is not decoration, since FNDCAccessContext::GetLocation goes on returning the owning
- * component's location until that flag is set.
- *
- * The rule underneath both is that the flag must itself be an input of the context, and the negative
- * case is a real engine struct rather than a fixture: FNiagaraDataChannelSearchParameters has exactly
- * the Location/bOverrideLocation pair by name, with neither marked NDCAccessContextInput. Nothing may
- * come of that, or a writer would flip bools on structs that never invited it.
- *
- * Editor-only, because all of this is read from metadata. A row stores the answer when it is created
- * or re-synced, so a cooked build never asks the question — which is why the function is not compiled
- * there at all rather than answering it a second, looser way.
- */
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FNDCBinderContextEnableFlagTest,
 	"NDCBinder.Editor.ContextEnableFlag",
@@ -421,14 +468,14 @@ bool FNDCBinderContextEnableFlagTest::RunTest(const FString& Parameters)
 	const UScriptStruct* const Context = FNDCAccessContext::StaticStruct();
 	TestEqual(TEXT("a field that states its gate gets the one it states"),
 		Flag(Context, TEXT("SystemToSpawn")), FName(TEXT("bOverrideSystemToSpawn")));
-	TestEqual(TEXT("a field that states nothing is paired by the bOverride convention"),
-		Flag(Context, TEXT("Location")), FName(TEXT("bOverrideLocation")));
+	TestEqual(TEXT("no name convention for a field without metadata"),
+		Flag(Context, TEXT("Location")), NAME_None);
 	TestEqual(TEXT("a gate is not itself a field with a gate"),
 		Flag(Context, TEXT("bOverrideLocation")), FName(NAME_None));
 	TestEqual(TEXT("and an input with no gate at all resolves to nothing"),
 		Flag(Context, TEXT("bReturnExistingSystems")), FName(NAME_None));
 
-	TestEqual(TEXT("the convention alone is not enough: the flag has to be an input of the context"),
+	TestEqual(TEXT("an unrelated struct supplies no inline checkbox"),
 		Flag(FNiagaraDataChannelSearchParameters::StaticStruct(), TEXT("Location")), FName(NAME_None));
 
 	return true;
@@ -650,6 +697,390 @@ bool FNDCBinderRowPasteTest::RunTest(const FString& Parameters)
 		}
 	}
 
+	return true;
+}
+
+static TSharedPtr<IPropertyHandle> FindDetailsHandle(const TSharedRef<IPropertyRowGenerator>& Generator, const FProperty* Property)
+{
+	TArray<TSharedRef<IDetailTreeNode>> Nodes = Generator->GetRootTreeNodes();
+	while (!Nodes.IsEmpty())
+	{
+		auto Node = Nodes.Pop();
+		auto Handle = Node->CreatePropertyHandle();
+		if (Handle && Handle->GetProperty() == Property)
+		{
+			return Handle;
+		}
+		TArray<TSharedRef<IDetailTreeNode>> Children;
+		Node->GetChildren(Children);
+		Nodes.Append(Children);
+	}
+	return nullptr;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FNDCBinderDetailsTransactionTest,
+	"NDCBinder.Editor.DetailsTransactions",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FNDCBinderDetailsTransactionTest::RunTest(const FString& Parameters)
+{
+	using namespace NDCBinderCustomizationPrivate;
+	UClass* Host = FindObject<UClass>(nullptr, TEXT("/Script/NDCBinderTests.NDCBinderTestFunctionHost"));
+	if (!TestNotNull(TEXT("test fixture class"), Host))
+	{
+		return false;
+	}
+	UObject* A = NewObject<UObject>(GetTransientPackage(), Host, NAME_None, RF_Transactional | RF_Transient);
+	UObject* B = NewObject<UObject>(GetTransientPackage(), Host, NAME_None, RF_Transactional | RF_Transient);
+	A->ProcessEvent(Host->FindFunctionByName(TEXT("PrepareFixture")), nullptr);
+	auto* Property = CastFieldChecked<FStructProperty>(Host->FindPropertyByName(TEXT("Fixture")));
+	FNDCBinder& First = *Property->ContainerPtrToValuePtr<FNDCBinder>(A);
+	FNDCBinder& Second = *Property->ContainerPtrToValuePtr<FNDCBinder>(B);
+	First.GetMutableContextBindingsUnchecked().Add(FNDCContextBinding::Make(TEXT("MissingInput"), TEXT("NoParams")));
+	Second.DataChannel = First.DataChannel;
+	const FName Flag(TEXT("bOverrideLocation"));
+	Second.GetMutableContextBindingsUnchecked().Add(FNDCContextBinding::MakeBool(Flag, false));
+
+	auto& Module = FModuleManager::LoadModuleChecked<FPropertyEditorModule>(TEXT("PropertyEditor"));
+	auto Generator = Module.CreatePropertyRowGenerator(FPropertyRowGeneratorArgs());
+	auto Export = [&]()
+	{
+		FString Value;
+		Property->ExportTextItem_Direct(Value, &First, nullptr, A, PPF_None);
+		return Value;
+	};
+	const FString Before = Export();
+	const bool bDirty = A->GetOutermost()->IsDirty();
+	for (int32 Pass = 0; Pass < 2; ++Pass)
+	{
+		Generator->SetObjects({ A });
+		TestTrue(TEXT("the binder property is displayed"), FindDetailsHandle(Generator, Property).IsValid());
+		TestEqual(TEXT("inspection preserves exported data"), Export(), Before);
+		TestEqual(TEXT("inspection preserves dirty state"), A->GetOutermost()->IsDirty(), bDirty);
+		TestTrue(TEXT("inspection leaves synchronization pending"), First.NeedsBindingSync());
+	}
+	First.SyncBindingsWithChannel();
+	Second.SyncBindingsWithChannel();
+	const FNDCVariableTarget Position{ TEXT("Position"), ENDCVariableType::Vector };
+	if (!TestTrue(TEXT("the fixture includes the position payload"),
+		First.GetBindings().Num() == 1 && Second.GetBindings().Num() == 1
+		&& Position.Matches(First.GetBindings()[0]) && Position.Matches(Second.GetBindings()[0])))
+	{
+		return false;
+	}
+	First.GetMutableBindingsUnchecked()[0] = FNDCVariableBinding::MakeEventDataBinding(Position.Name, Position.Type, TEXT("Location"));
+	Second.GetMutableBindingsUnchecked()[0] = FNDCVariableBinding::MakeFunctionBinding(Position.Name, Position.Type, TEXT("GetPosition"));
+	Generator->SetObjects({ A, B });
+	const auto Handle = FindDetailsHandle(Generator, Property);
+	const auto Rows = Handle ? Handle->GetChildHandle(FNDCBinder::GetContextBindingsPropertyName()) : nullptr;
+	if (!TestTrue(TEXT("sparse array property handle"), Rows.IsValid()))
+	{
+		return false;
+	}
+	const auto Payload = Handle->GetChildHandle(FNDCBinder::GetBindingsPropertyName());
+	if (!TestTrue(TEXT("payload handle"), Payload.IsValid()))
+	{
+		return false;
+	}
+	const auto ResetPosition = MakePayloadRowReset(MakeShared<FBindingDefaults>(Payload.ToSharedRef()), Position);
+	TestTrue(TEXT("both sources override the generated constant"), ResetPosition.IsResetToDefaultVisible(nullptr));
+	const int32 BeforePayload = GEditor->Trans->GetQueueLength();
+	ResetPosition.OnResetToDefaultClicked(nullptr);
+	TestTrue(TEXT("reset restores both generated rows and preserves the context"),
+		Position.Matches(First.GetBindings()[0]) && Position.Matches(Second.GetBindings()[0])
+		&& !First.GetBindings()[0].HasAuthoredContent() && !Second.GetBindings()[0].HasAuthoredContent()
+		&& !ResetPosition.IsResetToDefaultVisible(nullptr) && First.FindContextBinding(TEXT("MissingInput")));
+	if (TestEqual(TEXT("one payload reset transaction"), GEditor->Trans->GetQueueLength(), BeforePayload + 1))
+	{
+		GEditor->UndoTransaction();
+		TestTrue(TEXT("undo restores both active sources"),
+			First.GetBindings()[0].Source == ENDCValueSource::EventData && Second.GetBindings()[0].Source == ENDCValueSource::Function
+			&& ResetPosition.IsResetToDefaultVisible(nullptr));
+		GEditor->RedoTransaction();
+		TestFalse(TEXT("redo restores the default state"), ResetPosition.IsResetToDefaultVisible(nullptr));
+	}
+	const auto Defaults = MakeShared<FContextDefaults>(Rows.ToSharedRef(), FNDCAccessContext_GameplayBurst::StaticStruct());
+	const auto Reset = MakeContextRowReset(Defaults, Flag);
+	TestFalse(TEXT("stored native false and absence show the same state"), Reset.IsResetToDefaultVisible(nullptr));
+	TestNotNull(TEXT("inspection leaves the explicit value intact"), Second.FindContextBinding(Flag));
+	TestFalse(TEXT("unrelated sources do not enable another arrow"),
+		MakeContextRowReset(Defaults, TEXT("Location")).IsResetToDefaultVisible(nullptr));
+	const int32 Length = GEditor->Trans->GetQueueLength();
+	Defaults->SetBool(Flag, true);
+	TestTrue(TEXT("first object gains a true override"), First.FindContextBinding(Flag) && First.FindContextBinding(Flag)->bBoolValue);
+	TestTrue(TEXT("second object's existing override changes in place"), Second.GetContextBindings().Num() == 1
+		&& Second.FindContextBinding(Flag) && Second.FindContextBinding(Flag)->bBoolValue);
+	if (TestEqual(TEXT("multi-edit is one transaction"), GEditor->Trans->GetQueueLength(), Length + 1))
+	{
+		GEditor->UndoTransaction();
+		TestTrue(TEXT("undo restores absence and explicit false"), !First.FindContextBinding(Flag)
+			&& Second.FindContextBinding(Flag) && !Second.FindContextBinding(Flag)->bBoolValue);
+		GEditor->RedoTransaction();
+		TestTrue(TEXT("redo restores both values"), First.FindContextBinding(Flag) && First.FindContextBinding(Flag)->bBoolValue
+			&& Second.FindContextBinding(Flag) && Second.FindContextBinding(Flag)->bBoolValue);
+	}
+	const int32 BeforeReset = GEditor->Trans->GetQueueLength();
+	Reset.OnResetToDefaultClicked(nullptr);
+	TestTrue(TEXT("reset removes only the selected input"), !First.FindContextBinding(Flag)
+		&& !Second.FindContextBinding(Flag) && First.FindContextBinding(TEXT("MissingInput")));
+	TestFalse(TEXT("the arrow hides after reset"), Reset.IsResetToDefaultVisible(nullptr));
+	TestTrue(TEXT("the checkbox follows the native default after reset"),
+		ReadContextBool(Rows.ToSharedRef(), Flag, true) == ECheckBoxState::Checked
+		&& ReadContextBool(Rows.ToSharedRef(), Flag, false) == ECheckBoxState::Unchecked);
+	if (TestEqual(TEXT("multi-reset is one transaction"), GEditor->Trans->GetQueueLength(), BeforeReset + 1))
+	{
+		GEditor->UndoTransaction();
+		TestTrue(TEXT("undo restores the overrides and arrow"), First.FindContextBinding(Flag)
+			&& Second.FindContextBinding(Flag) && Reset.IsResetToDefaultVisible(nullptr));
+		GEditor->RedoTransaction();
+		TestFalse(TEXT("redo hides the arrow again"), Reset.IsResetToDefaultVisible(nullptr));
+	}
+	Defaults->SetBool(Flag, true);
+	TestTrue(TEXT("manual edit enables reset"), Reset.IsResetToDefaultVisible(nullptr));
+	Defaults->SetBool(Flag, false);
+	TestTrue(TEXT("manual return to the default removes redundant rows on both objects"),
+		!First.FindContextBinding(Flag) && !Second.FindContextBinding(Flag) && !Reset.IsResetToDefaultVisible(nullptr));
+
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FNDCBinderContextResetTest,
+	"NDCBinder.Editor.ContextReset",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FNDCBinderContextResetTest::RunTest(const FString& Parameters)
+{
+	using namespace NDCBinderCustomizationPrivate;
+	auto& Module = FModuleManager::LoadModuleChecked<FPropertyEditorModule>(TEXT("PropertyEditor"));
+	auto Generator = Module.CreatePropertyRowGenerator(FPropertyRowGeneratorArgs());
+	const FName Flag(TEXT("bOverrideLocation"));
+
+	// The Blueprint variable default editor can provide a standalone struct without an archetype.
+	auto Standalone = MakeShared<FStructOnScope>(FNDCBinder::StaticStruct());
+	auto* StandaloneWriter = reinterpret_cast<FNDCBinder*>(Standalone->GetStructMemory());
+	const auto* Type = FNDCAccessContext_GameplayBurst::StaticStruct();
+	StandaloneWriter->DefaultAccessContext.AccessContext.InitializeAs(Type);
+	StandaloneWriter->GetMutableContextBindingsUnchecked().Add(FNDCContextBinding::MakeBool(Flag, true));
+	Generator->SetStructure(Standalone);
+	const auto StandaloneRows = FindDetailsHandle(Generator,
+		FNDCBinder::StaticStruct()->FindPropertyByName(FNDCBinder::GetContextBindingsPropertyName()));
+	if (!TestTrue(TEXT("standalone sparse array handle"), StandaloneRows.IsValid()))
+	{
+		return false;
+	}
+	const auto Baseline = MakeShared<FContextDefaults>(StandaloneRows.ToSharedRef(), Type);
+	const auto Clear = MakeContextRowReset(Baseline, Flag);
+	TestTrue(TEXT("standalone override can be cleared"), Clear.IsResetToDefaultVisible(nullptr));
+	Clear.OnResetToDefaultClicked(nullptr);
+	TestTrue(TEXT("standalone reset removes the source and hides the arrow"),
+		!StandaloneWriter->FindContextBinding(Flag) && !Clear.IsResetToDefaultVisible(nullptr));
+
+	const auto Context = FindDetailsHandle(Generator,
+		FNDCBinder::StaticStruct()->FindPropertyByName(GET_MEMBER_NAME_CHECKED(FNDCBinder, DefaultAccessContext)));
+	if (!TestTrue(TEXT("standalone native context handle"), Context.IsValid()))
+	{
+		return false;
+	}
+	for (const auto& Row : DescribeContextRows(Type, {}))
+	{
+		const auto Reset = MakeContextRowReset(Baseline, Row.Field->GetFName(),
+			Row.Mode == EContextMode::Native ? Context : nullptr, Row.Checkbox);
+		TestFalse(*FString::Printf(TEXT("unmodified %s has no arrow"), *Row.Field->GetName()),
+			Reset.IsResetToDefaultVisible(nullptr));
+	}
+	auto& Burst = StandaloneWriter->DefaultAccessContext.GetChecked<FNDCAccessContext_GameplayBurst>();
+	const auto Cell = MakeContextRowReset(Baseline, TEXT("CellSizeOverride"), Context, TEXT("bOverrideCellSize"));
+	Burst.bOverrideCellSize = true;
+	TestTrue(TEXT("inline switch alone enables reset"), Cell.IsResetToDefaultVisible(nullptr));
+	Burst.bOverrideCellSize = false;
+	TestFalse(TEXT("unticking the switch restores the default"), Cell.IsResetToDefaultVisible(nullptr));
+	Burst.CellSizeOverride = FVector(1.0);
+	Burst.bOverrideCellSize = true;
+	Burst.bForceAttachToOwningComponent = true;
+	Cell.OnResetToDefaultClicked(nullptr);
+	TestTrue(TEXT("reset restores the native vector and switch without changing neighboring bits"),
+		Burst.CellSizeOverride == FNDCAccessContext_GameplayBurst().CellSizeOverride
+		&& !Burst.bOverrideCellSize && Burst.bForceAttachToOwningComponent && !Cell.IsResetToDefaultVisible(nullptr));
+
+	const auto* Custom = FindObject<UScriptStruct>(nullptr, TEXT("/Script/NDCBinderTests.NDCBinderTestAccess"));
+	if (!TestNotNull(TEXT("custom context type"), Custom))
+	{
+		return false;
+	}
+	const auto CustomDefaults = MakeShared<FContextDefaults>(StandaloneRows.ToSharedRef(), Custom);
+	const FName Independent(TEXT("bIndependent"));
+	const auto Toggle = MakeContextRowReset(CustomDefaults, Independent);
+	CustomDefaults->SetBool(Independent, false);
+	TestTrue(TEXT("false overrides a native true"), Toggle.IsResetToDefaultVisible(nullptr));
+	CustomDefaults->SetBool(Independent, true);
+	TestTrue(TEXT("manual true removes a redundant override"), !Toggle.IsResetToDefaultVisible(nullptr)
+		&& !StandaloneWriter->FindContextBinding(Independent));
+
+	// Use a transient class so that inherited data never touches the native test CDO.
+	UClass* Host = FindObject<UClass>(nullptr, TEXT("/Script/NDCBinderTests.NDCBinderTestFunctionHost"));
+	if (!TestNotNull(TEXT("test fixture class"), Host))
+	{
+		return false;
+	}
+	auto* Property = CastFieldChecked<FStructProperty>(Host->FindPropertyByName(TEXT("Fixture")));
+	const FName Name = MakeUniqueObjectName(GetTransientPackage(), UBlueprint::StaticClass(), TEXT("NDCResetTest"));
+	UBlueprint* Parent = FKismetEditorUtilities::CreateBlueprint(Host, GetTransientPackage(), Name, BPTYPE_Normal);
+	if (!TestTrue(TEXT("transient parent class"), Parent && Parent->GeneratedClass))
+	{
+		return false;
+	}
+	UObject* Defaults = Parent->GeneratedClass->GetDefaultObject();
+	Defaults->ProcessEvent(Host->FindFunctionByName(TEXT("PrepareFixture")), nullptr);
+	auto* Template = Property->ContainerPtrToValuePtr<FNDCBinder>(Defaults);
+	Template->DefaultAccessContext.AccessContext.InitializeAs(Type);
+	auto& ParentBurst = Template->DefaultAccessContext.GetChecked<FNDCAccessContext_GameplayBurst>();
+	ParentBurst.bForceAttachToOwningComponent = true;
+	ParentBurst.bOverrideSystemToSpawn = true;
+	Template->GetMutableContextBindingsUnchecked().Add(FNDCContextBinding::MakeBool(Flag, true));
+	CastChecked<UBlueprintGeneratedClass>(Parent->GeneratedClass)->UpdateCustomPropertyListForPostConstruction();
+	const FName ChildName = MakeUniqueObjectName(GetTransientPackage(), UBlueprint::StaticClass(), TEXT("NDCResetChild"));
+	UBlueprint* Derived = FKismetEditorUtilities::CreateBlueprint(Parent->GeneratedClass, GetTransientPackage(), ChildName, BPTYPE_Normal);
+	if (!TestTrue(TEXT("transient child class"), Derived && Derived->GeneratedClass))
+	{
+		return false;
+	}
+	UObject* Child = Derived->GeneratedClass->GetDefaultObject();
+	auto* Writer = Property->ContainerPtrToValuePtr<FNDCBinder>(Child);
+	if (!TestNotNull(TEXT("the child class inherited the parent's explicit true"), Writer->FindContextBinding(Flag)))
+	{
+		return false;
+	}
+	Writer->GetMutableContextBindingsUnchecked().Insert(FNDCContextBinding::Make(TEXT("Location"), TEXT("GetLocation")), 0);
+	Generator->SetObjects({ Child });
+	const auto ChildHandle = FindDetailsHandle(Generator, Property);
+	const auto ChildRows = ChildHandle ? ChildHandle->GetChildHandle(FNDCBinder::GetContextBindingsPropertyName()) : nullptr;
+	if (!TestTrue(TEXT("child sparse array property handle"), ChildRows.IsValid()))
+	{
+		return false;
+	}
+	const auto ChildDefaults = MakeShared<FContextDefaults>(ChildRows.ToSharedRef(), Type);
+	const auto Revert = MakeContextRowReset(ChildDefaults, Flag);
+	TestFalse(TEXT("array order does not create an override"), Revert.IsResetToDefaultVisible(nullptr));
+	ChildDefaults->SetBool(Flag, false);
+	TestNotNull(TEXT("native false still overrides inherited true"), Writer->FindContextBinding(Flag));
+	TestTrue(TEXT("changed inherited source enables reset"), Revert.IsResetToDefaultVisible(nullptr));
+	Revert.OnResetToDefaultClicked(nullptr);
+	TestTrue(TEXT("reset restores explicit inherited true by name"), Writer->FindContextBinding(Flag)
+		&& Writer->FindContextBinding(Flag)->bBoolValue && Writer->FindContextBinding(TEXT("Location"))
+		&& !Revert.IsResetToDefaultVisible(nullptr));
+	ChildDefaults->SetBool(Flag, false);
+	ChildDefaults->SetBool(Flag, true);
+	TestFalse(TEXT("manual return to the inherited constant hides the arrow"), Revert.IsResetToDefaultVisible(nullptr));
+	SetContextSource(ChildRows.ToSharedRef(), Flag, {});
+	TestTrue(TEXT("missing inherited source enables reset"), Revert.IsResetToDefaultVisible(nullptr));
+	Revert.OnResetToDefaultClicked(nullptr);
+	TestTrue(TEXT("reset restores a removed inherited source"), Writer->FindContextBinding(Flag)
+		&& !Revert.IsResetToDefaultVisible(nullptr));
+	const auto ChildContext = ChildHandle->GetChildHandle(GET_MEMBER_NAME_CHECKED(FNDCBinder, DefaultAccessContext));
+	const auto Force = MakeContextRowReset(ChildDefaults, TEXT("bForceAttachToOwningComponent"), ChildContext);
+	auto& ChildBurst = Writer->DefaultAccessContext.GetChecked<FNDCAccessContext_GameplayBurst>();
+	TestFalse(TEXT("unchanged parent value takes precedence over native false"), Force.IsResetToDefaultVisible(nullptr));
+	ChildBurst.bForceAttachToOwningComponent = false;
+	TestTrue(TEXT("overridden parent value enables reset"), Force.IsResetToDefaultVisible(nullptr));
+	Force.OnResetToDefaultClicked(nullptr);
+	TestTrue(TEXT("reset restores the parent value"), ChildBurst.bForceAttachToOwningComponent && !Force.IsResetToDefaultVisible(nullptr));
+
+	const auto System = MakeContextRowReset(ChildDefaults, TEXT("SystemToSpawn"), ChildContext, TEXT("bOverrideSystemToSpawn"));
+	TestTrue(TEXT("parent enables the inline switch"), ChildBurst.bOverrideSystemToSpawn && !System.IsResetToDefaultVisible(nullptr));
+	ChildBurst.bOverrideSystemToSpawn = false;
+	TestTrue(TEXT("disabling an inherited switch still allows reset"), System.IsResetToDefaultVisible(nullptr));
+	System.OnResetToDefaultClicked(nullptr);
+	TestTrue(TEXT("reset restores the parent switch"), ChildBurst.bOverrideSystemToSpawn
+		&& !System.IsResetToDefaultVisible(nullptr) && ParentBurst.bOverrideSystemToSpawn);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FNDCBinderPayloadResetTest,
+	"NDCBinder.Editor.PayloadReset",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FNDCBinderPayloadResetTest::RunTest(const FString& Parameters)
+{
+	using namespace NDCBinderCustomizationPrivate;
+	UClass* Host = FindObject<UClass>(nullptr, TEXT("/Script/NDCBinderTests.NDCBinderTestFunctionHost"));
+	if (!TestNotNull(TEXT("test fixture class"), Host))
+	{
+		return false;
+	}
+	auto* Property = CastFieldChecked<FStructProperty>(Host->FindPropertyByName(TEXT("Fixture")));
+	const FName Name = MakeUniqueObjectName(GetTransientPackage(), UBlueprint::StaticClass(), TEXT("NDCPayloadResetTest"));
+	UBlueprint* Parent = FKismetEditorUtilities::CreateBlueprint(Host, GetTransientPackage(), Name, BPTYPE_Normal);
+	if (!TestTrue(TEXT("transient parent class"), Parent && Parent->GeneratedClass))
+	{
+		return false;
+	}
+
+	const FNDCVariableTarget Hit{ TEXT("Hit"), ENDCVariableType::Position };
+	const FNDCVariableTarget Mode{ TEXT("Mode"), ENDCVariableType::Enum, StaticEnum<ENDCValueSource>() };
+	const FNDCVariableTarget Tint{ TEXT("Tint"), ENDCVariableType::LinearColor };
+	const FNDCVariableTarget Count{ TEXT("Count"), ENDCVariableType::Int32 };
+	auto* Template = Property->ContainerPtrToValuePtr<FNDCBinder>(Parent->GeneratedClass->GetDefaultObject());
+	auto& Original = Template->GetMutableBindingsUnchecked();
+	Original = {
+		FNDCVariableBinding::MakeFunctionBinding(Hit.Name, Hit.Type, TEXT("GetHit")),
+		FNDCVariableBinding::MakeFunctionBinding(Mode.Name, Mode.Type, TEXT("GetOtherMode"), StaticEnum<ENDCVariableType>()),
+		FNDCVariableBinding::MakeEventDataBinding(Tint.Name, ENDCVariableType::Vector4, TEXT("Color")),
+		FNDCVariableBinding::MakeFunctionBinding(Count.Name, Count.Type, NAME_None)
+	};
+	Original[3].Source = ENDCValueSource::Constant;
+	Original[3].IntValue = 12;
+	CastChecked<UBlueprintGeneratedClass>(Parent->GeneratedClass)->UpdateCustomPropertyListForPostConstruction();
+	UObject* Child = NewObject<UObject>(GetTransientPackage(), Parent->GeneratedClass, NAME_None, RF_Transactional | RF_Transient);
+	auto& Rows = Property->ContainerPtrToValuePtr<FNDCBinder>(Child)->GetMutableBindingsUnchecked();
+	Rows = {
+		FNDCVariableBinding::MakeEventDataBinding(Mode.Name, Mode.Type, TEXT("Mode"), Mode.Enum),
+		FNDCVariableBinding::MakeFunctionBinding(Tint.Name, Tint.Type, TEXT("GetTint")),
+		Original[0], Original[3]
+	};
+
+	auto& Module = FModuleManager::LoadModuleChecked<FPropertyEditorModule>(TEXT("PropertyEditor"));
+	auto Generator = Module.CreatePropertyRowGenerator(FPropertyRowGeneratorArgs());
+	Generator->SetObjects({ Child });
+	const auto Handle = FindDetailsHandle(Generator, Property);
+	const auto Payload = Handle ? Handle->GetChildHandle(FNDCBinder::GetBindingsPropertyName()) : nullptr;
+	if (!TestTrue(TEXT("payload array handle"), Payload.IsValid()))
+	{
+		return false;
+	}
+	const auto Defaults = MakeShared<FBindingDefaults>(Payload.ToSharedRef());
+	const auto ResetHit = MakePayloadRowReset(Defaults, Hit);
+	Rows[2].VectorValue = FVector(9.0);
+	TestFalse(TEXT("order and inactive constants do not expose an arrow"), ResetHit.IsResetToDefaultVisible(nullptr));
+	Rows[2].Source = ENDCValueSource::EventData;
+	Rows[2].BoundEventDataField = TEXT("Location");
+	TestTrue(TEXT("a changed binding is resettable"), ResetHit.IsResetToDefaultVisible(nullptr));
+	ResetHit.OnResetToDefaultClicked(nullptr);
+	TestTrue(TEXT("reset finds the parent function by target and leaves its neighbors alone"),
+		Rows.Num() == 4 && Rows[2].Source == ENDCValueSource::Function && Rows[2].BoundFunction == TEXT("GetHit")
+		&& !ResetHit.IsResetToDefaultVisible(nullptr) && Rows[0].IsBound() && Rows[1].IsBound());
+
+	const auto ResetMode = MakePayloadRowReset(Defaults, Mode);
+	ResetMode.OnResetToDefaultClicked(nullptr);
+	TestTrue(TEXT("a different enum falls back to the child's own schema"),
+		Mode.Matches(Rows[0]) && Rows[0].Source == ENDCValueSource::Constant && !ResetMode.IsResetToDefaultVisible(nullptr));
+	const auto ResetTint = MakePayloadRowReset(Defaults, Tint);
+	ResetTint.OnResetToDefaultClicked(nullptr);
+	TestTrue(TEXT("a different logical type uses the fresh white constant"),
+		Tint.Matches(Rows[1]) && Rows[1].Source == ENDCValueSource::Constant && Rows[1].ColorValue == FLinearColor::White
+		&& !ResetTint.IsResetToDefaultVisible(nullptr));
+
+	const auto ResetCount = MakePayloadRowReset(Defaults, Count);
+	Rows[3].IntValue = 0;
+	TestTrue(TEXT("a local zero overrides the parent's constant"), ResetCount.IsResetToDefaultVisible(nullptr));
+	Rows[3].BoundFunction = TEXT("Inactive");
+	Rows[3].IntValue = 12;
+	TestFalse(TEXT("typing the default back hides the arrow"), ResetCount.IsResetToDefaultVisible(nullptr));
+	Rows[3].IntValue = 7;
+	ResetCount.OnResetToDefaultClicked(nullptr);
+	TestTrue(TEXT("reset restores the inherited constant"), Rows[3].IntValue == 12 && !ResetCount.IsResetToDefaultVisible(nullptr));
 	return true;
 }
 

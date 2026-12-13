@@ -184,16 +184,14 @@ bool FNDCBinderChannelSyncTest::RunTest(const FString& Parameters)
 		TestNull(TEXT("a row whose value was put back to the default is dropped"), FindRow(Retyped, TEXT("Size")));
 	}
 
-	// A CONTEXT row is the other half of stale, and it is treated the other way round: dropped by the
-	// sync, silently. The panel draws a row per context FIELD and finds the binding for it, so a
-	// binding whose field is gone has no row of its own — it cannot be seen, explained or deleted, and
-	// keeping it would only leave a compile error with nothing to click.
+	// A missing input survives inspection and explicit reconciliation until discarded.
 	Writer.GetMutableContextBindingsUnchecked().Add(
 		FNDCContextBinding::Make(TEXT("NoSuchContextField"), TEXT("NoParams")));
 	const int32 NumContextBefore = Writer.GetContextBindings().Num();
 	Writer.SyncBindingsWithChannel();
-	TestEqual(TEXT("a context row whose field is gone is dropped by the sync"),
-		Writer.GetContextBindings().Num(), NumContextBefore - 1);
+	TestEqual(TEXT("sync preserves authored context conflicts"),
+		Writer.GetContextBindings().Num(), NumContextBefore);
+	TestTrue(TEXT("explicit discard removes the conflict"), Writer.PruneStaleBindings());
 
 	// And the guard that makes that safe: with no channel there is no context type, every row would
 	// look stale, and dropping them all would lose an author's work for unassigning a picker.
@@ -206,9 +204,7 @@ bool FNDCBinderChannelSyncTest::RunTest(const FString& Parameters)
 			Unassigned.GetContextBindings().Num(), 1);
 	}
 
-	// The case that made FNDCFieldCache key on the row's type: a sync carries the existing row over
-	// and then rewrites Type from the channel, so a row can change what it means without being
-	// replaced. Anything remembered against the old type has to stop matching.
+	// Reconciliation cannot silently change the meaning of an authored source.
 	Writer.GetMutableBindingsUnchecked()[0].Source = ENDCValueSource::EventData;
 	Writer.GetMutableBindingsUnchecked()[0].BoundEventDataField = TEXT("Location");
 	const FProperty* LocationField = Writer.FindEventDataField(TEXT("Location"));
@@ -216,8 +212,12 @@ bool FNDCBinderChannelSyncTest::RunTest(const FString& Parameters)
 
 	Writer.DataChannel = MakeChannelAsset({ { TEXT("Position"), FloatType } });
 	Writer.SyncBindingsWithChannel();
-	TestEqual(TEXT("the row is retyped in place"), Writer.GetBindings()[0].Type, ENDCVariableType::Float);
-
+	TestEqual(TEXT("conflicting binding keeps its type"), Writer.GetBindings()[0].Type, ENDCVariableType::Vector);
+	TestTrue(TEXT("the type conflict is actionable"), Writer.HasStaleBindings());
+	TestFalse(TEXT("repeated inspection does not schedule another sync"), Writer.NeedsBindingSync());
+	Writer.PruneStaleBindings();
+	Writer.SyncBindingsWithChannel();
+	TestEqual(TEXT("discard and sync uses the new type"), Writer.GetBindings()[0].Type, ENDCVariableType::Float);
 	const FProperty* Cached = nullptr;
 	TestFalse(TEXT("what was remembered for the old type no longer matches"),
 		Writer.GetBindings()[0].EventFieldCache.TryGet(Writer.GetEventDataType(), TEXT("Location"), Cached, Writer.GetBindings()[0].Type));
@@ -249,6 +249,8 @@ bool FNDCBinderVarOffsetTest::RunTest(const FString& Parameters)
 		{ TEXT("Tint"),     FNiagaraTypeDefinition::GetColorDef() },
 		{ TEXT("Origin"),   FNiagaraTypeDefinition::GetPositionDef() },
 		{ TEXT("Id"),       FNiagaraTypeDefinition::GetIDDef() },
+		{ TEXT("Burst"),    FNiagaraTypeDefinition(FNiagaraSpawnInfo::StaticStruct()) },
+		{ TEXT("Choice"),   FNiagaraTypeDefinition(StaticEnum<ENDCBinderTestEnum>()) },
 	});
 
 	UNiagaraDataChannel* Channel = Writer.GetChannel();
@@ -258,13 +260,12 @@ bool FNDCBinderVarOffsetTest::RunTest(const FString& Parameters)
 		return false;
 	}
 	Writer.SyncBindingsWithChannel();
-	TestEqual(TEXT("one row per channel variable"), Writer.GetBindings().Num(), 10);
+	TestEqual(TEXT("one row per channel variable"), Writer.GetBindings().Num(), 12);
 
 	// The claim this whole path rests on: the index resolved once names exactly the buffer the
 	// by-name write would have found on every write. Asked of Niagara's own lookup, not of a copy of
 	// its logic — if the two ever disagree, rows would write into the wrong variable in silence.
-	Writer.ResolveVarOffsets(Channel->GetLayoutInfo());
-	TestEqual(TEXT("one offset per row"), Writer.VarOffsets.Num(), Writer.GetBindings().Num());
+	TestEqual(TEXT("one offset per row"), Writer.GetVariableOffsets().Num(), Writer.GetBindings().Num());
 
 	const FNiagaraDataChannelGameDataPtr Data = Channel->CreateGameData();
 	if (!Data.IsValid())
@@ -277,7 +278,7 @@ bool FNDCBinderVarOffsetTest::RunTest(const FString& Parameters)
 	for (int32 RowIndex = 0; RowIndex < Writer.GetBindings().Num(); ++RowIndex)
 	{
 		const FNDCVariableBinding& Binding = Writer.GetBindings()[RowIndex];
-		const int32 Offset = Writer.VarOffsets[RowIndex];
+		const int32 Offset = Writer.GetVariableOffsets()[RowIndex];
 		const FString What = FString::Printf(TEXT("row '%s'"), *Binding.VarName.ToString());
 
 		if (!TestTrue(*(What + TEXT(" resolves to a buffer")), Buffers.IsValidIndex(Offset)))
@@ -292,8 +293,7 @@ bool FNDCBinderVarOffsetTest::RunTest(const FString& Parameters)
 	// A row the channel has no place for resolves to nothing rather than to some other row's buffer.
 	Writer.GetMutableBindingsUnchecked().AddDefaulted_GetRef().VarName = TEXT("NoSuchVariable");
 	Writer.GetMutableBindingsUnchecked().Last().Type = ENDCVariableType::Vector;
-	Writer.ResolveVarOffsets(Channel->GetLayoutInfo());
-	TestEqual(TEXT("a row with no matching variable resolves to INDEX_NONE"), Writer.VarOffsets.Last(), (int32)INDEX_NONE);
+	TestEqual(TEXT("a row with no matching variable resolves to INDEX_NONE"), Writer.GetVariableOffsets().Last(), (int32)INDEX_NONE);
 
 	// Two channel variables of one name and different types. The channel asset makes names unique on
 	// add and on duplicate but not on rename, so this is authorable; and the layout is a TMap, so
@@ -320,12 +320,11 @@ bool FNDCBinderVarOffsetTest::RunTest(const FString& Parameters)
 		FNDCVariableBinding::MakeFunctionBinding(TEXT("Shared"), ENDCVariableType::Int32, NAME_None),
 		FNDCVariableBinding::MakeFunctionBinding(TEXT("Shared"), ENDCVariableType::Float, NAME_None),
 	};
-	Ambiguous.ResolveVarOffsets(AmbiguousChannel->GetLayoutInfo());
 	const TConstArrayView<FNiagaraDataChannelVariableBuffer> AmbiguousBuffers = AmbiguousData->GetVariableBuffers();
 	for (int32 RowIndex = 0; RowIndex < Ambiguous.GetBindings().Num(); ++RowIndex)
 	{
 		const FNDCVariableBinding& Binding = Ambiguous.GetBindings()[RowIndex];
-		const int32 Offset = Ambiguous.VarOffsets[RowIndex];
+		const int32 Offset = Ambiguous.GetVariableOffsets()[RowIndex];
 		const FString What = FString::Printf(TEXT("the '%s' row typed %s"), *Binding.VarName.ToString(),
 			*StaticEnum<ENDCVariableType>()->GetNameStringByValue((int64)Binding.Type));
 
@@ -419,9 +418,7 @@ bool FNDCBinderSignatureTest::RunTest(const FString& Parameters)
 	TestFalse(TEXT("a non-struct parameter is rejected"),
 		Writer.IsValidValueFunction(FindTestFunction(TEXT("NonStructParam")), ENDCVariableType::Vector));
 
-	// By value or by const reference, never by mutable reference. The call path aliases a by-reference
-	// parameter to the caller's own event data rather than deep-copying it, so a function that could
-	// write through it could reallocate a buffer the caller still owns.
+	// Getters cannot write back to the caller.
 	TestTrue(TEXT("a const reference to the event data is accepted"),
 		Writer.IsValidValueFunction(FindTestFunction(TEXT("ConstEventDataRef")), ENDCVariableType::Vector));
 	TestFalse(TEXT("a mutable reference to the event data is rejected"),
@@ -1057,9 +1054,7 @@ bool FNDCBinderCallMarshallingTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("no event data leaves the parameter default-constructed"),
 		UNDCBinderTestFunctionHost::LastContext.Tags.Num(), 0);
 
-	// A const reference parameter is passed as a bitwise alias of the caller's struct rather than a
-	// deep copy, so it exercises the other half of the marshalling — and it is what real bound
-	// functions declare. Getting the ownership wrong here would corrupt the caller's struct.
+	// The generated const reference signature also receives an owned parameter copy.
 	FNDCContextBinding RefRow = FNDCContextBinding::Make(TEXT("SystemToSpawn"), TEXT("RecordCallByRef"));
 
 	UNDCBinderTestFunctionHost::ResetCallRecord();
@@ -1071,11 +1066,16 @@ bool FNDCBinderCallMarshallingTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("by reference, the event data's array arrives intact"),
 		UNDCBinderTestFunctionHost::LastContext.Tags, EventData.Tags);
 
-	// Called repeatedly, because a stale alias or a wrongly destroyed one only shows up the second time.
+	FNDCAccessContextInst Custom;
+	Custom.AccessContext.InitializeAs(FNDCBinderTestAccess::StaticStruct());
+	const FNDCContextBinding Label = FNDCContextBinding::Make(TEXT("Label"), TEXT("GetLabel"));
 	for (int32 Pass = 0; Pass < 3; ++Pass)
 	{
 		UNDCBinderTestFunctionHost::ResetCallRecord();
 		Writer.ApplyContextBinding(RefRow, Context, Host, FConstStructView::Make(EventData));
+		Writer.ApplyContextBinding(Label, Custom, Host, {});
+		TestEqual(TEXT("a heap-backed return survives call teardown"),
+			Custom.GetChecked<FNDCBinderTestAccess>().Label, Host->GetLabel());
 	}
 	TestEqual(TEXT("the caller's struct survives repeated by-reference calls"), EventData.Tags.Num(), 2);
 	TestEqual(TEXT("the caller's struct still holds its values"), EventData.Tags[0], FName(TEXT("Alpha")));
@@ -1118,28 +1118,44 @@ bool FNDCBinderContextApplyTest::RunTest(const FString& Parameters)
 			(bool)Context.GetChecked<FNDCAccessContext>().bOverrideLocation);
 	}
 
-	// A Transient gate cannot be authored — it does not serialize, so the panel has no checkbox for
-	// it — which leaves the write as the only thing that can set it. bOverrideLocation is one, and
-	// Location is dead without it: GetLocation() returns the owning component's location instead.
+	// Exercise both location sources, including a valid origin and a packed flag.
 	{
 		FNDCAccessContextInst Context = MakeContext();
-		FNDCContextBinding Row = FNDCContextBinding::Make(
-			TEXT("Location"), TEXT("ReturnsVector"), /*bRequired=*/ false, TEXT("bOverrideLocation"));
-		Writer.ApplyContextBinding(Row, Context, Host, FConstStructView::Make(EventData));
-		TestTrue(TEXT("writing a field switches on a gate that could not have been authored"),
-			(bool)Context.GetChecked<FNDCAccessContext>().bOverrideLocation);
+		auto& Ctx = Context.GetChecked<FNDCAccessContext>();
+		USceneComponent* Component = NewObject<USceneComponent>();
+		Component->SetWorldLocation(FVector(41, 42, 43));
+		TestFalse(TEXT("component is away from the origin"), Component->GetComponentLocation().IsZero());
+		const FNDCBinderTestContext Origin;
+		const auto Location = FNDCContextBinding::MakeFromEventData(TEXT("Location"), TEXT("Location"));
+		for (bool bOverride : { false, true })
+		{
+			Ctx.OwningComponent = Component;
+			Ctx.bOverrideSystemToSpawn = true;
+			Writer.ApplyContextBinding(FNDCContextBinding::MakeBool(TEXT("bOverrideLocation"), bOverride), Context, Host, {});
+			Writer.ApplyContextBinding(Location, Context, Host, FConstStructView::Make(Origin));
+			TestEqual(TEXT("location does not change its override"), bool(Ctx.bOverrideLocation), bOverride);
+			TestEqual(TEXT("override selects origin or component"), Ctx.GetLocation(),
+				bOverride ? FVector::ZeroVector : Component->GetComponentLocation());
+			TestTrue(TEXT("neighboring bit is unchanged"), bool(Ctx.bOverrideSystemToSpawn));
+			Ctx.OwningComponent = nullptr;
+			TestEqual(TEXT("without a component both states use the input"), Ctx.GetLocation(), FVector::ZeroVector);
+			Writer.ApplyContextBinding(Location, Context, Host, {});
+			TestEqual(TEXT("missing data never flips the flag"), bool(Ctx.bOverrideLocation), bOverride);
+		}
+		FNDCAccessContextInst Custom;
+		Custom.AccessContext.InitializeAs(FNDCBinderTestAccess::StaticStruct());
+		TestTrue(TEXT("absent row respects native true"), Custom.GetChecked<FNDCBinderTestAccess>().bIndependent);
+		Writer.ApplyContextBinding(FNDCContextBinding::MakeBool(TEXT("bIndependent"), false), Custom, Host, {});
+		TestFalse(TEXT("explicit false overrides native true"), Custom.GetChecked<FNDCBinderTestAccess>().bIndependent);
 	}
 
-	// An authorable gate is the opposite: it is a checkbox on the field's own row, so it belongs to
-	// whoever ticked it. A write that set it behind their back would make that checkbox a lie, so a
-	// bound field whose gate is clear is written and then ignored by the channel — and the panel
-	// marks that rather than quietly repairing it.
+	// A persistent inline checkbox stays under the author's control.
 	{
 		FNDCAccessContextInst Context = MakeContext();
 		FNDCAccessContext& Ctx = Context.GetChecked<FNDCAccessContext>();
 
 		FNDCContextBinding Row = FNDCContextBinding::Make(
-			TEXT("SystemToSpawn"), TEXT("ReturnsComponent"), /*bRequired=*/ false, TEXT("bOverrideSystemToSpawn"));
+			TEXT("SystemToSpawn"), TEXT("ReturnsComponent"));
 		UNDCBinderTestFunctionHost::ComponentToReturn.Reset(NewObject<USceneComponent>());
 
 		Writer.ApplyContextBinding(Row, Context, Host, FConstStructView::Make(EventData));
@@ -1158,7 +1174,7 @@ bool FNDCBinderContextApplyTest::RunTest(const FString& Parameters)
 		Ctx.SystemToSpawn = Host; // stand-in for an authored default
 
 		FNDCContextBinding Row = FNDCContextBinding::Make(
-			TEXT("SystemToSpawn"), TEXT("RecordCall"), /*bRequired=*/ false, TEXT("bOverrideSystemToSpawn"));
+			TEXT("SystemToSpawn"), TEXT("RecordCall"));
 		TestTrue(TEXT("a null answer does not decline the write when the row is optional"),
 			Writer.ApplyContextBinding(Row, Context, Host, FConstStructView::Make(EventData)));
 		TestEqual(TEXT("a null answer leaves the authored value alone"),
@@ -1173,6 +1189,41 @@ bool FNDCBinderContextApplyTest::RunTest(const FString& Parameters)
 		FNDCContextBinding Row = FNDCContextBinding::Make(TEXT("SystemToSpawn"), TEXT("RecordCall"), /*bRequired=*/ true);
 		TestFalse(TEXT("a null answer declines the write when the row is required"),
 			Writer.ApplyContextBinding(Row, Context, Host, FConstStructView::Make(EventData)));
+	}
+
+	// A null read can decline a required row only after the source type has been accepted.
+	{
+		AddExpectedMessagePlain(TEXT("does not fit this context field"), ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains);
+		const FNDCBinder ObjectWriter = MakeWriter(FNDCBinderTestNestedContext::StaticStruct());
+		FNDCBinderTestNestedContext Input;
+		FNDCAccessContextInst Context = MakeContext();
+		USceneComponent* const Component = NewObject<USceneComponent>();
+		Context.GetChecked<FNDCAccessContext>().OwningComponent = Component;
+		FNDCContextBinding Row = FNDCContextBinding::MakeFromEventData(TEXT("OwningComponent"), TEXT("Object"), true);
+		TestTrue(TEXT("incompatible null is a broken source, not a veto"),
+			ObjectWriter.ApplyContextBinding(Row, Context, Host, FConstStructView::Make(Input)));
+		TestTrue(TEXT("a broken source preserves the component"), Context.GetChecked<FNDCAccessContext>().OwningComponent == Component);
+		Row.FieldName = TEXT("SystemToSpawn");
+		TestFalse(TEXT("a compatible required null declines"),
+			ObjectWriter.ApplyContextBinding(Row, Context, Host, FConstStructView::Make(Input)));
+	}
+
+	{
+		const FNDCBinder SoftWriter = MakeWriter(FNDCBinderTestNestedContext::StaticStruct());
+		FNDCBinderTestNestedContext Input;
+		FNDCAccessContextInst Context = MakeContext();
+		auto& Target = Context.GetChecked<FNDCAccessContext>().SystemToSpawn;
+		const FNDCContextBinding Row = FNDCContextBinding::MakeFromEventData(TEXT("SystemToSpawn"), TEXT("Soft"), true);
+		const auto Apply = [&]() { return SoftWriter.ApplyContextBinding(Row, Context, Host, FConstStructView::Make(Input)); };
+		TestFalse(TEXT("an empty required soft reference declines"), Apply());
+		Input.Soft = Host;
+		TestTrue(TEXT("a resident soft reference resolves"), Apply());
+		TestTrue(TEXT("resident object assigned"), Target.Get() == Host);
+		Input.Soft = TSoftObjectPtr<UObject>(FSoftObjectPath(TEXT("/Game/NDCBinder_Unloaded.NDCBinder_Unloaded")));
+		AddExpectedMessagePlain(TEXT("is not resident"), ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains);
+		TestTrue(TEXT("an unresolved path is a broken source"), Apply());
+		TestTrue(TEXT("repeated unresolved reads preserve the default"), Apply() && Target.Get() == Host);
+		TestNull(TEXT("no package was loaded"), FindPackage(nullptr, TEXT("/Game/NDCBinder_Unloaded")));
 	}
 
 	// A row that cannot run must not be able to turn a write off: a typo in a function name would
@@ -1374,12 +1425,12 @@ bool FNDCBinderEventDataBindingTest::RunTest(const FString& Parameters)
 
 	FNDCAccessContextInst Context = MakeContext();
 	FNDCContextBinding Row = FNDCContextBinding::MakeFromEventData(
-		TEXT("Location"), TEXT("Location"), /*bRequired=*/ false, TEXT("bOverrideLocation"));
+		TEXT("Location"), TEXT("Location"));
 	TestTrue(TEXT("an event data row does not decline the write"),
 		Writer.ApplyContextBinding(Row, Context, /*FunctionOwner=*/ nullptr, FConstStructView::Make(EventData)));
 	TestEqual(TEXT("the member's value lands in the context field"),
 		Context.GetChecked<FNDCAccessContext>().Location, EventData.Location);
-	TestTrue(TEXT("and its transient gate is set, as for any other row"),
+	TestFalse(TEXT("the independent transient flag is unchanged"),
 		(bool)Context.GetChecked<FNDCAccessContext>().bOverrideLocation);
 
 	// A row naming a field that is gone is skipped, never fatal — the same rule every broken binding
@@ -1712,6 +1763,49 @@ bool FNDCBinderValidationStaleRowTest::RunTest(const FString& Parameters)
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FNDCBinderSchemaDriftTest,
+	"NDCBinder.Validation.SchemaDrift",
+	EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::EngineFilter)
+
+bool FNDCBinderSchemaDriftTest::RunTest(const FString& Parameters)
+{
+	using namespace NDCBinderTestsPrivate;
+	FNDCBinder Writer;
+	Writer.DataChannel = MakeChannelAsset({ { TEXT("Origin"), FNiagaraTypeDefinition::GetPositionDef() } });
+	auto CheckConflict = [this, &Writer](const TCHAR* Expected)
+	{
+		FDataValidationContext Report;
+		TestEqual(TEXT("invalid before any panel refresh"),
+			Writer.ValidateBindings(UNDCBinderTestFunctionHost::StaticClass(), TEXT("Test"), Report),
+			EDataValidationResult::Invalid);
+		TestTrue(TEXT("one diagnostic identifies the destination"), Report.GetIssues().Num() == 1
+			&& Report.GetIssues()[0].Message.ToString().Contains(Expected));
+	};
+
+	FNDCVariableBinding& Row = Writer.GetMutableBindingsUnchecked().AddDefaulted_GetRef();
+	Row.VarName = TEXT("Origin");
+	Row.Type = ENDCVariableType::Float;
+	Row.FloatValue = 7;
+	CheckConflict(TEXT("Position"));
+	TestTrue(TEXT("validation preserved the stored type"), Row.Type == ENDCVariableType::Float);
+	Row.Source = ENDCValueSource::Function;
+	Row.BoundFunction = TEXT("ReturnsDouble");
+	CheckConflict(TEXT("Position"));
+	Writer.DataChannel = MakeChannelAsset({});
+	CheckConflict(TEXT("Origin"));
+
+	Writer.DataChannel = MakeChannelAsset({ { TEXT("Origin"), FNiagaraTypeDefinition(StaticEnum<ENDCBinderTestEnum>()) } });
+	Row = FNDCVariableBinding();
+	Row.VarName = TEXT("Origin");
+	Row.Type = ENDCVariableType::Enum;
+	Row.EnumDef = StaticEnum<ENDCBinderTestOtherEnum>();
+	Row.EnumValue = 1;
+	CheckConflict(TEXT("NDCBinderTestEnum"));
+	TestEqual(TEXT("a different enum cannot alias the integer buffer"), Writer.GetVariableOffsets()[0], int32(INDEX_NONE));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FNDCBinderValidationWideEnumTest,
 	"NDCBinder.Validation.WideEnum",
 	EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::EngineFilter)
@@ -1959,13 +2053,13 @@ bool FNDCBinderEndToEndWriteTest::RunTest(const FString& Parameters)
 	// Read back through the same buffer indices the write used: the row order is the order they were
 	// added, and VarOffsets is parallel to it.
 	const int32 Base = Scope.GetStartIndex();
-	TestEqual(TEXT("one resolved offset per row"), Writer.VarOffsets.Num(), Writer.GetBindings().Num());
-	TestEqual(TEXT("the row for a departed variable resolves to nothing"), Writer.VarOffsets.Last(), (int32)INDEX_NONE);
+	TestEqual(TEXT("one resolved index per row"), Writer.GetVariableOffsets().Num(), Writer.GetBindings().Num());
+	TestEqual(TEXT("the row for a departed variable resolves to nothing"), Writer.GetVariableOffsets().Last(), (int32)INDEX_NONE);
 
 	auto ReadVector = [&](int32 RowIndex, int32 Element)
 	{
 		FVector Value = FVector::ZeroVector;
-		Data->Read<FVector>(Writer.VarOffsets[RowIndex], Base + Element, Value, /*bPreviousFrame=*/ false);
+		Data->Read<FVector>(Writer.GetVariableOffsets()[RowIndex], Base + Element, Value, /*bPreviousFrame=*/ false);
 		return Value;
 	};
 
@@ -1979,21 +2073,56 @@ bool FNDCBinderEndToEndWriteTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("element 1: the constant row is unchanged by any of it"), ReadVector(2, 1), FVector(9.0, 8.0, 7.0));
 
 	int32 Count = 0;
-	Data->Read<int32>(Writer.VarOffsets[3], Base, Count, /*bPreviousFrame=*/ false);
+	Data->Read<int32>(Writer.GetVariableOffsets()[3], Base, Count, /*bPreviousFrame=*/ false);
 	TestEqual(TEXT("an int row writes its function's return value"), Count, 7);
 
 	double Scale = 0.0;
-	Data->Read<double>(Writer.VarOffsets[4], Base, Scale, /*bPreviousFrame=*/ false);
+	Data->Read<double>(Writer.GetVariableOffsets()[4], Base, Scale, /*bPreviousFrame=*/ false);
 	TestEqual(TEXT("a float row writes its function's return value"), Scale, 0.5);
 
 	FNiagaraBool Flag;
-	Data->Read<FNiagaraBool>(Writer.VarOffsets[5], Base, Flag, /*bPreviousFrame=*/ false);
+	Data->Read<FNiagaraBool>(Writer.GetVariableOffsets()[5], Base, Flag, /*bPreviousFrame=*/ false);
 	TestTrue(TEXT("a bool row writes its function's return value"), Flag.GetValue());
 
 	// The buffer grew by exactly the two elements asked for, and by nothing the skipped row added.
 	TestEqual(TEXT("the write claimed exactly two elements"), Data->Num(), Base + 2);
 
+	TestFalse(TEXT("an open scope cannot be reused"), Writer.BeginWrite(Scope, World, Context, 1, Host));
+	FNDCBinder Foreign = Writer;
+	Foreign.WriteBindings(Scope, 0, Host, FConstStructView::Make(Second));
+	TestEqual(TEXT("a foreign binder cannot overwrite the first element"), ReadVector(0, 0), First.Location);
+	// Simulate an adjacent reservation in the same game buffer.
+	Data->SetNum(Base + 3);
+	Data->Write<FVector>(Writer.GetVariableOffsets()[0], Base + 2, First.Location);
+	Writer.WriteBindings(Scope, 2, Host, FConstStructView::Make(Second));
+	TestEqual(TEXT("Count cannot address a later reservation"), ReadVector(0, 2), First.Location);
+	const int32 EventIndex = Writer.GetVariableOffsets()[0];
+	const int32 ConstantIndex = Writer.GetVariableOffsets()[2];
 	Scope.End();
+
+	Writer.GetMutableBindingsUnchecked().Swap(0, 2);
+	if (TestTrue(TEXT("reordered writer opens"), Writer.BeginWrite(Scope, World, Context, 1, Host)))
+	{
+		const int32 Start = Scope.GetStartIndex();
+		if (TestTrue(TEXT("the new slice follows an existing reservation"), Start > 0))
+		{
+			Scope.GetData()->Write<FVector>(EventIndex, Start - 1, First.Location);
+			Writer.WriteBindings(Scope, -1, Host, FConstStructView::Make(Second));
+			FVector Sentinel;
+			Scope.GetData()->Read<FVector>(EventIndex, Start - 1, Sentinel, false);
+			TestEqual(TEXT("negative index preserves the previous reservation"), Sentinel, First.Location);
+		}
+		Writer.WriteBindings(Scope, 0, Host, FConstStructView::Make(Second));
+		FVector Value;
+		Scope.GetData()->Read<FVector>(EventIndex, Start, Value, false);
+		TestEqual(TEXT("same-size reorder resolves the original target"), Value, Second.Location);
+		TestEqual(TEXT("constant moved with its target"), Writer.GetVariableOffsets()[0], ConstantIndex);
+		Scope.End();
+	}
+	Writer.GetMutableBindingsUnchecked().Swap(0, 2);
+	Writer.GetMutableBindingsUnchecked()[0].VarName = TEXT("Gone");
+	TestEqual(TEXT("retarget invalidates a cached hit"), Writer.GetVariableOffsets()[0], int32(INDEX_NONE));
+	Writer.GetMutableBindingsUnchecked()[0].VarName = TEXT("FromEventData");
 
 	// The rebind the field cache used to miss, checked where it actually went wrong: on a writer whose
 	// cache is warm from the write above. Pointing a row somewhere else changes neither its type nor
@@ -2015,7 +2144,7 @@ bool FNDCBinderEndToEndWriteTest::RunTest(const FString& Parameters)
 		FVector Written = FVector::ZeroVector;
 		if (const FNiagaraDataChannelGameDataPtr& ReboundData = Rebound.GetData(); ReboundData.IsValid())
 		{
-			ReboundData->Read<FVector>(Writer.VarOffsets[0], Rebound.GetStartIndex(), Written, /*bPreviousFrame=*/ false);
+			ReboundData->Read<FVector>(Writer.GetVariableOffsets()[0], Rebound.GetStartIndex(), Written, /*bPreviousFrame=*/ false);
 		}
 		TestFalse(TEXT("a rebound row no longer writes the field it used to name"), Written == First.Location);
 		Rebound.End();
@@ -2101,8 +2230,47 @@ bool FNDCBinderReentrantWriteTest::RunTest(const FString& Parameters)
 	Host->ReentrantWriter = nullptr;
 	Host->ReentrantWorld = nullptr;
 	Host->OtherChannel = nullptr;
+	FNDCBinder Other;
+	Other.DataChannel = OtherAsset;
+	FNDCAccessContextInst Context;
+	FNDCAccessContextInst OtherContext;
+	Writer.ResolveAccessContext(Context, Host, {});
+	Other.ResolveAccessContext(OtherContext, Host, {});
+	FNDCWriteScope A, B, C;
+	TestTrue(TEXT("open A"), Writer.BeginWrite(A, World, Context, 1, Host));
+	TestTrue(TEXT("open B"), Other.BeginWrite(B, World, OtherContext, 1, Host));
+	A.End();
+	TestFalse(TEXT("ending A leaves B protected"), Other.BeginWrite(C, World, OtherContext, 1, Host));
+	TestTrue(TEXT("A can reopen while B is held"), Writer.BeginWrite(C, World, Context, 1, Host));
+	C.End();
+	B.End();
 	TestTrue(TEXT("the channel is writable again once the write is over"),
 		Writer.WriteToChannel(World, Host, FConstStructView()));
+
+	// Hold the maximum number of different channels. Refusal on a ninth channel must happen
+	// before its existing Niagara buffer is extended.
+	FNDCWriteScope Held[8];
+	FNDCBinder Nested[8];
+	TestTrue(TEXT("seed a reservation on the ninth channel"), Writer.BeginWrite(A, World, Context, 1, Host));
+	const FNiagaraDataChannelGameDataPtr Existing = A.GetData();
+	A.End();
+	if (Existing)
+	{
+		const int32 Before = Existing->Num();
+		for (int32 I = 0; I < UE_ARRAY_COUNT(Held); ++I)
+		{
+			Nested[I].DataChannel = MakeChannelAsset({ { TEXT("Position"), FNiagaraTypeDefinition::GetVec3Def() } });
+			WorldMan->InitDataChannel(Nested[I].DataChannel->Get(), true);
+			TestTrue(TEXT("distinct channel within limit"), Nested[I].BeginWrite(Held[I], World, Context, 1, Host));
+		}
+		TestFalse(TEXT("nesting limit refuses the next channel"), Writer.BeginWrite(A, World, Context, 1, Host));
+		TestEqual(TEXT("refusal reserves no elements"), Existing->Num(), Before);
+		for (int32 I = 0; I < UE_ARRAY_COUNT(Held); ++I)
+		{
+			Held[I].End();
+			WorldMan->RemoveDataChannel(Nested[I].DataChannel->Get());
+		}
+	}
 
 	Host->RemoveFromRoot();
 	Asset->RemoveFromRoot();
@@ -2210,6 +2378,24 @@ bool FNDCBinderManyElementsWriteTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("element 1 was handed its own event data"), Record[1], Second.Location);
 	TestEqual(TEXT("element 2 was handed its own event data"), Record[2], Third.Location);
 
+	// Boxed arrays can contain a different type after a valid first element.
+	FNDCBinderTestNestedContext Mixed;
+	Mixed.Boxed.Add(FInstancedStruct::Make(First));
+	Mixed.Boxed.Add(FInstancedStruct::Make(FVector::OneVector));
+	Mixed.Boxed.Add(FInstancedStruct::Make(Third));
+	const FArrayProperty* Boxes = FindFProperty<FArrayProperty>(FNDCBinderTestNestedContext::StaticStruct(), TEXT("Boxed"));
+	FNDCEventDataViews MixedViews;
+	TestTrue(TEXT("collect mixed boxed elements"), UNDCBinderLibrary::CollectEventDataViews(Boxes, &Mixed.Boxed, MixedViews));
+	AddExpectedMessagePlain(TEXT("event data at index 1"), ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains);
+	UNDCBinderTestFunctionHost::ResetCallRecord();
+	TestTrue(TEXT("a mismatched element does not cancel the batch"), Writer.WriteToChannel(World, Host, MixedViews));
+	if (TestEqual(TEXT("mixed count"), Record.Num(), 3))
+	{
+		TestEqual(TEXT("first payload preserved"), Record[0], First.Location);
+		TestEqual(TEXT("bad element uses default argument"), Record[1], FNDCBinderTestContext().Location);
+		TestEqual(TEXT("last payload preserved"), Record[2], Third.Location);
+	}
+
 	// The single-element form still means exactly one element, through the same code.
 	UNDCBinderTestFunctionHost::ResetCallRecord();
 	TestTrue(TEXT("the single-element form still writes"),
@@ -2225,6 +2411,24 @@ bool FNDCBinderManyElementsWriteTest::RunTest(const FString& Parameters)
 	TestFalse(TEXT("an empty batch writes nothing"),
 		Writer.WriteToChannel(World, Host, TConstArrayView<FConstStructView>()));
 	TestEqual(TEXT("and calls nothing"), Record.Num(), 0);
+
+	// A batch uses element zero exactly once for routing, then one getter per payload.
+	auto& Inputs = Writer.GetMutableContextBindingsUnchecked();
+	Inputs.Add(FNDCContextBinding::Make(TEXT("Location"), TEXT("RecordAndReturnLocation")));
+	Inputs.Add(FNDCContextBinding::MakeBool(TEXT("bOverrideLocation"), true));
+	TestTrue(TEXT("shared context batch"), Writer.WriteToChannel(World, Host, Views));
+	if (TestEqual(TEXT("one context and three payload reads"), Record.Num(), 4))
+	{
+		TestEqual(TEXT("context is resolved from element zero"), Record[0], First.Location);
+		TestEqual(TEXT("payload still starts at zero"), Record[1], First.Location);
+		TestEqual(TEXT("payload ends at the last event"), Record[3], Third.Location);
+	}
+	UNDCBinderTestFunctionHost::ResetCallRecord();
+	Inputs.Insert(FNDCContextBinding::Make(TEXT("OwningComponent"), TEXT("ReturnsComponent"), true), 0);
+	TestFalse(TEXT("a required null declines the batch"), Writer.WriteToChannel(World, Host, Views));
+	TestTrue(TEXT("decline runs no later getters"), Record.IsEmpty());
+	Inputs.RemoveAt(0);
+	TestTrue(TEXT("a decline releases the channel"), Writer.WriteToChannel(World, Host, Views));
 
 	//~ The Blueprint node reaches the same place, but it cannot be called from here: it is a custom
 	//~ thunk, and only compiled bytecode can hand one a wildcard array. What it does before reaching

@@ -2,12 +2,12 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "NDCBinder.h"
 #include "StructUtils/InstancedStruct.h"
 #include "UObject/Object.h"
 #include "UObject/StrongObjectPtr.h"
 #include "NDCBinderTestTypes.generated.h"
 
-struct FNDCBinder;
 class UWorld;
 class UNiagaraSystem;
 class UNiagaraDataChannelAsset;
@@ -94,7 +94,22 @@ struct FNDCBinderTestContext
 	FVector Corners[2] = { FVector::ZeroVector, FVector::ZeroVector };
 };
 
-/** A second struct type, to prove the parameter is matched by type and not just "some struct". */
+/** Additional transient inputs with native defaults and a compound edit condition. */
+USTRUCT()
+struct FNDCBinderTestAccess : public FNDCAccessContext
+{
+	GENERATED_BODY()
+
+	UPROPERTY(Transient, meta = (NDCAccessContextInput))
+	FString Label;
+
+	UPROPERTY(Transient, meta = (NDCAccessContextInput))
+	bool bIndependent = true;
+
+	UPROPERTY(EditAnywhere, meta = (NDCAccessContextInput, EditCondition = "bIndependent && bOverrideLocation"))
+	float Conditional = 0.0f;
+};
+
 USTRUCT()
 struct FNDCBinderTestOtherContext
 {
@@ -164,6 +179,9 @@ struct FNDCBinderTestNestedContext
 	UPROPERTY()
 	TObjectPtr<UObject> Object = nullptr;
 
+	UPROPERTY()
+	TSoftObjectPtr<UObject> Soft;
+
 #if WITH_EDITORONLY_DATA
 	/** Resolves in the editor and would read nothing in a cooked build, so it is refused in both. */
 	UPROPERTY()
@@ -201,6 +219,12 @@ class UNDCBinderTestFunctionHost : public UObject
 	GENERATED_BODY()
 
 public:
+	UPROPERTY(EditAnywhere, Category = "NDC")
+	FNDCBinder Fixture;
+
+	UFUNCTION()
+	void PrepareFixture();
+
 	/**
 	 * A getter that writes while a write is already in flight, which is what the re-entrancy guard is
 	 * for: author code runs in the middle of a write, and the channel's scratch access context and the
@@ -242,11 +266,7 @@ public:
 	UFUNCTION()
 	FVector NonStructParam(int32 NotAStruct) const;
 
-	/**
-	 * The right struct, by mutable reference. Refused: a binding is a read, and the call path hands a
-	 * by-reference parameter a shallow alias of the caller's event data — writing through it would
-	 * reallocate buffers the caller still owns.
-	 */
+	/** Mutable references imply output parameters and cannot be getters. */
 	UFUNCTION()
 	FVector MutableEventDataRef(UPARAM(ref) FNDCBinderTestContext& EventData) const;
 
@@ -304,11 +324,9 @@ public:
 	UFUNCTION()
 	UNiagaraSystem* RecordCall(FNDCBinderTestContext EventData) const;
 
-	/**
-	 * The same, taking the event data by reference. UHT marks a const reference parameter as an out
-	 * parameter, which the writer passes as a bitwise alias rather than a deep copy — a different code
-	 * path, and the one every realistic bound function uses.
-	 */
+	UFUNCTION()
+	FString GetLabel() const { return FString::ChrN(128, TEXT('a')); }
+
 	UFUNCTION()
 	UNiagaraSystem* RecordCallByRef(const FNDCBinderTestContext& EventData) const;
 
@@ -333,7 +351,6 @@ public:
 
 	//~ A matched pair for the performance test: identical bodies, one reached by reflection and one
 	//~ called directly. Neither records anything, so what is timed is the dispatch and nothing else.
-	//~ By const reference, like every real bound function, which is the aliased parameter path.
 
 	//~ BlueprintNativeEvent on purpose: that is what every real bound getter is, and its dispatch is
 	//~ the one being measured. A plain UFUNCTION would flatter the result.
